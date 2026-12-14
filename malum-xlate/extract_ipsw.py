@@ -3,8 +3,9 @@
 
 Writes the kernelcache Mach-O and DeviceTree to the downloads directory, the kernelcache again as
 WORK/vma2_raw.img (the malum_xlate.py input), and the vma2 TrustCaches to the rootfs directory.
-With --images it also extracts the vma2 OS, Cryptex and ramdisk images, and with --decrypt it
-decrypts any .aea image through fetch_macos27_rootfs.py.
+With --ramdisk it writes the restore ramdisk as WORK/ramdisk_gpt.raw (GPT + APFS, the
+malum_pack.py --with-ramdisk input). With --images it also extracts the vma2 OS, Cryptex and
+ramdisk images, and with --decrypt it decrypts any .aea image through fetch_macos27_rootfs.py.
 """
 from __future__ import annotations
 
@@ -16,7 +17,10 @@ import plistlib
 import shutil
 import struct
 import sys
+import tempfile
+import uuid
 import zipfile
+import zlib
 from pathlib import Path
 
 from malum_xlate import VMA2_TEXT_EXEC_OFF, VMA2_TEXT_EXEC_SIZE, VMA2_VIRT_BASE
@@ -165,6 +169,76 @@ def check_flat_layout(macho: bytes) -> list[tuple[str, int, int, int]]:
     return segs
 
 
+APFS_PART_TYPE = uuid.UUID("7C3457EF-0000-11AA-AA11-00306543ECAC")
+SECTOR = 512
+GPT_ENTRIES = 128
+GPT_ENTRY_SIZE = 128
+GPT_FIRST_PART_LBA = 40  # 4 KiB aligned
+
+
+def is_apfs_container(data: bytes) -> bool:
+    return data[32:36] == b"NXSB"
+
+
+def is_gpt_disk(data: bytes) -> bool:
+    return data[SECTOR : SECTOR + 8] == b"EFI PART"
+
+
+def wrap_gpt(apfs: bytes, disk_guid: uuid.UUID | None = None, part_guid: uuid.UUID | None = None) -> bytes:
+    """Wrap a raw APFS container in a 512-byte-sector GPT disk with one APFS partition."""
+    if not is_apfs_container(apfs):
+        raise ValueError("not an APFS container (no NXSB magic)")
+    part_sectors = -(-len(apfs) // SECTOR)
+    table_sectors = GPT_ENTRIES * GPT_ENTRY_SIZE // SECTOR
+    first, last = GPT_FIRST_PART_LBA, GPT_FIRST_PART_LBA + part_sectors - 1
+    total = last + 1 + table_sectors + 1
+    disk_guid = disk_guid or uuid.uuid4()
+    part_guid = part_guid or uuid.uuid4()
+
+    entries = bytearray(GPT_ENTRIES * GPT_ENTRY_SIZE)
+    struct.pack_into("<16s16sQQQ72s", entries, 0, APFS_PART_TYPE.bytes_le, part_guid.bytes_le,
+                     first, last, 0, "ramdisk".encode("utf-16-le"))
+    entries_crc = zlib.crc32(entries)
+
+    def header(current: int, backup: int, entries_lba: int) -> bytes:
+        hdr = bytearray(struct.pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 0x00010000, 92, 0, 0, current, backup,
+                                    2 + table_sectors, total - 2 - table_sectors,
+                                    disk_guid.bytes_le, entries_lba, GPT_ENTRIES, GPT_ENTRY_SIZE, entries_crc))
+        struct.pack_into("<I", hdr, 16, zlib.crc32(hdr))
+        return bytes(hdr).ljust(SECTOR, b"\0")
+
+    disk = bytearray(total * SECTOR)
+    mbr_size = min(total - 1, 0xFFFFFFFF)
+    struct.pack_into("<B3sB3sII", disk, 446, 0, b"\0\x02\0", 0xEE, b"\xff\xff\xff", 1, mbr_size)
+    disk[510:512] = b"\x55\xaa"
+    disk[SECTOR : 2 * SECTOR] = header(1, total - 1, 2)
+    disk[2 * SECTOR : (2 + table_sectors) * SECTOR] = entries
+    disk[first * SECTOR : first * SECTOR + len(apfs)] = apfs
+    backup_entries = total - 1 - table_sectors
+    disk[backup_entries * SECTOR : (total - 1) * SECTOR] = entries
+    disk[(total - 1) * SECTOR :] = header(total - 1, 1, backup_entries)
+    return bytes(disk)
+
+
+def ramdisk_disk_image(payload: bytes, scratch: Path) -> bytes:
+    """GPT disk image from a restore ramdisk payload (raw APFS, GPT disk, or UDIF .dmg)."""
+    if payload[-512:-508] == b"koly":
+        lib = find_liblzfse()
+        if lib:
+            os.environ.setdefault("MALUM_LZFSE_SO", lib)
+        from dmg_to_raw import convert_dmg
+
+        src, dst = scratch / "ramdisk.udif", scratch / "ramdisk.raw"
+        src.write_bytes(payload)
+        convert_dmg(src, dst)
+        payload = dst.read_bytes()
+    if is_gpt_disk(payload):
+        return payload
+    if is_apfs_container(payload):
+        return wrap_gpt(payload)
+    raise ValueError("restore ramdisk is neither UDIF, GPT nor raw APFS")
+
+
 def vma2_manifest(manifest: dict) -> dict:
     """Return the vma2 build identity's Manifest, preferring an Erase install variant."""
     identities = [bi for bi in manifest.get("BuildIdentities", [])
@@ -210,6 +284,7 @@ def main() -> None:
     ap.add_argument("--downloads-dir", type=Path, default=DOWNLOADS)
     ap.add_argument("--rootfs-dir", type=Path, default=ROOTFS)
     ap.add_argument("--work-dir", type=Path, default=WORK)
+    ap.add_argument("--ramdisk", action="store_true", help="write the restore ramdisk as WORK/ramdisk_gpt.raw")
     ap.add_argument("--images", action="store_true", help="also extract the vma2 .dmg/.dmg.aea images (~20 GB)")
     ap.add_argument("--decrypt", action="store_true", help="decrypt extracted .aea images (needs network)")
     args = ap.parse_args()
@@ -237,6 +312,21 @@ def main() -> None:
                         if isinstance(e, dict) and e.get("Info", {}).get("Path")})
         for p in (p for p in paths if p.endswith(".trustcache")):
             extract_member(ipsw, p, args.rootfs_dir / Path(p).name)
+
+        if args.ramdisk:
+            rd_member = manifest_path(manifest, "RestoreRamDisk")
+            if rd_member.endswith(".aea"):
+                sys.exit(f"restore ramdisk {rd_member} is AEA-encrypted; not supported by --ramdisk yet")
+            rd_file = extract_member(ipsw, rd_member, args.rootfs_dir / Path(rd_member).name)
+            raw = rd_file.read_bytes()
+            payload = unwrap_im4p(raw) if raw[:1] == b"\x30" else raw
+            with tempfile.TemporaryDirectory() as td:
+                disk = ramdisk_disk_image(payload, Path(td))
+            rd_out = args.work_dir / "ramdisk_gpt.raw"
+            write_atomic(rd_out, disk)
+            rd_tc = f"Firmware/{Path(rd_member).name}.trustcache"
+            print(f"[RAMDISK] {rd_member} -> {rd_out} ({len(disk):,} B); its TrustCache: "
+                  f"{args.rootfs_dir / Path(rd_tc).name if rd_tc in paths else 'NOT FOUND in manifest'}", flush=True)
 
         if args.images:
             for p in (p for p in paths if p.endswith((".dmg", ".dmg.aea"))):

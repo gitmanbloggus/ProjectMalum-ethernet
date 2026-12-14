@@ -27,7 +27,8 @@ Requires Python 3.10+. Run from the repository root.
 
    This writes `build/downloads/macos27-27.2.1-26B131/` (kernelcache Mach-O, `DeviceTree.vma2macosap.bin`),
    `build/macos27-rootfs/*.trustcache` and `build/work/vma2_raw.img`, and refuses a kernelcache whose
-   `__TEXT_EXEC` does not match `malum_xlate.py`. Add `--images` for the OS/Cryptex/ramdisk images (~20 GB)
+   `__TEXT_EXEC` does not match `malum_xlate.py`. Add `--ramdisk` to also write the restore ramdisk as
+   `build/work/ramdisk_gpt.raw` (GPT + APFS), `--images` for the OS/Cryptex/ramdisk images (~20 GB)
    and `--decrypt` to decrypt the `.aea` ones (needs network and `liblzfse`; `brew install lzfse` on macOS).
 
 2. Translate and inject the EL1 shim (needs `aarch64-linux-gnu-gcc`, `-objdump`, `-nm` and `-objcopy`;
@@ -40,6 +41,15 @@ Requires Python 3.10+. Run from the repository root.
 
 Packing `kernel_2712.img` (`malum_pack.py`) is not yet reproducible from this repository: it imports
 `appledt` and `nvram` modules that are not included.
+
+To boot the restore ramdisk instead (single-user shell on the serial console), pack with
+`--with-ramdisk --trustcache build/macos27-rootfs/<ramdisk>.dmg.trustcache` (the path `extract_ipsw.py --ramdisk`
+prints), copy `build/work/ramdisk_gpt.raw` to `/boot/firmware/malum/`, and add this line to `/boot/firmware/tryboot.txt`
+so the firmware loads it where the packed loader expects it:
+
+```
+initramfs ramdisk_gpt.raw 0x08000000
+```
 
 ## Architectural Guarantees
 

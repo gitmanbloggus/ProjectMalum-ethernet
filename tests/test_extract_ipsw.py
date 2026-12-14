@@ -5,7 +5,10 @@ from __future__ import annotations
 import ctypes
 import struct
 import sys
+import tempfile
 import unittest
+import uuid
+import zlib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -98,6 +101,45 @@ class TestFlatLayout(unittest.TestCase):
     def test_rejects_wrong_arch(self) -> None:
         with self.assertRaises(ValueError):
             ex.check_flat_layout(struct.pack("<8I", ex.MH_MAGIC_64, 0x01000007, 0, 0, 0, 0, 0, 0))
+
+
+def fake_apfs(size: int = 0x10000) -> bytes:
+    data = bytearray(size)
+    data[32:36] = b"NXSB"
+    return bytes(data)
+
+
+class TestGptWrap(unittest.TestCase):
+    def test_layout_and_crcs(self) -> None:
+        apfs = fake_apfs()
+        disk = ex.wrap_gpt(apfs, uuid.UUID(int=1), uuid.UUID(int=2))
+        total = len(disk) // 512
+        self.assertEqual(disk[510:512], b"\x55\xaa")
+        self.assertEqual(disk[450], 0xEE)
+        for hdr_lba, cur, backup, entries_lba in ((1, 1, total - 1, 2), (total - 1, total - 1, 1, total - 33)):
+            hdr = bytearray(disk[hdr_lba * 512 : hdr_lba * 512 + 92])
+            self.assertEqual(hdr[:8], b"EFI PART")
+            crc = struct.unpack_from("<I", hdr, 16)[0]
+            struct.pack_into("<I", hdr, 16, 0)
+            self.assertEqual(crc, zlib.crc32(hdr))
+            fields = struct.unpack_from("<QQQQ16sQIII", hdr, 24)
+            self.assertEqual(fields[:4], (cur, backup, 34, total - 34))
+            self.assertEqual(fields[5], entries_lba)
+            entries = disk[entries_lba * 512 : (entries_lba + 32) * 512]
+            self.assertEqual(fields[8], zlib.crc32(entries))
+            ptype, _, first, last = struct.unpack_from("<16s16sQQ", entries, 0)
+            self.assertEqual(ptype, ex.APFS_PART_TYPE.bytes_le)
+            self.assertEqual((first, last), (40, 40 + len(apfs) // 512 - 1))
+        self.assertEqual(disk[40 * 512 : 40 * 512 + len(apfs)], apfs)
+
+    def test_ramdisk_image_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            apfs = fake_apfs()
+            self.assertTrue(ex.is_gpt_disk(ex.ramdisk_disk_image(apfs, Path(td))))
+            gpt = ex.wrap_gpt(apfs)
+            self.assertEqual(ex.ramdisk_disk_image(gpt, Path(td)), gpt)
+            with self.assertRaises(ValueError):
+                ex.ramdisk_disk_image(bytes(4096), Path(td))
 
 
 class TestManifest(unittest.TestCase):
