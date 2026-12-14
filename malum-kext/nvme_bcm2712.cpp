@@ -8,6 +8,7 @@
 
 #include "nvme_bcm2712.hpp"
 #include "malum_platform.hpp"
+#include "pcie_bcm2712.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::nvme {
@@ -150,24 +151,6 @@ inline uint32_t read_le32(const uint8_t *p) noexcept {
 
 inline uint16_t read_le16(const uint8_t *p) noexcept {
     return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8);
-}
-
-uint32_t pcie1_cfg_rd32(MmioRegion &rc, uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off) noexcept {
-    const uint32_t idx = (static_cast<uint32_t>(bus) << 20) | (static_cast<uint32_t>(dev) << 15) |
-                         (static_cast<uint32_t>(fn) << 12);
-    rc.wr32(platform::kPcieExtCfgIndex, idx);
-    platform::dsb_sy();
-    return rc.rd32(platform::kPcieExtCfgData + (off & 0xFFCu));
-}
-
-void pcie1_cfg_wr32(MmioRegion &rc, uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off,
-                    uint32_t val) noexcept {
-    const uint32_t idx = (static_cast<uint32_t>(bus) << 20) | (static_cast<uint32_t>(dev) << 15) |
-                         (static_cast<uint32_t>(fn) << 12);
-    rc.wr32(platform::kPcieExtCfgIndex, idx);
-    platform::dsb_sy();
-    rc.wr32(platform::kPcieExtCfgData + (off & 0xFFCu), val);
-    platform::dsb_sy();
 }
 
 inline void ring_sq_doorbell(NvmeDriver &d, const QueuePair &q) noexcept {
@@ -674,8 +657,14 @@ bool register_nvme() noexcept {
     const uint32_t pcie_st = rc.rd32(platform::kPcieMiscPcieStatus);
     if ((pcie_st & (kPcieStatusPhylinkup | kPcieStatusDlActive)) !=
         (kPcieStatusPhylinkup | kPcieStatusDlActive)) {
-        klog("[PI5-NVME] PCIe1 link down (status=0x%08x; no NVMe SSD attached)\n", pcie_st);
-        return false;
+        uint32_t gen = 2u; /* bcm2712.dtsi max-link-speed */
+        kpi_PE_parse_boot_argn("pi5_pcie_gen", &gen, sizeof(gen));
+        if (gen < 1u || gen > 3u) gen = 2u;
+        klog("[PI5-NVME] PCIe1 link down (status=0x%08x); bringing up RC at Gen%u\n", pcie_st, gen);
+        if (!pcie::bring_up_pcie1(rc, static_cast<uint8_t>(gen))) {
+            klog("[PI5-NVME] PCIe1 bring-up failed (no NVMe SSD attached?)\n");
+            return false;
+        }
     }
 
     const uint32_t lnksta = rc.rd32(kPcieCapLinkStatusOff) >> 16;
@@ -685,19 +674,19 @@ bool register_nvme() noexcept {
     /* Program proven BCM2712 64 GiB hole-free inbound DMA (RC_BAR4=0x15 + UBUS_BAR4_REMAP) */
     platform::configure_bcm2712_inbound_dma(rc);
 
-    const uint32_t id = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x00u);
-    const uint32_t cls = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x08u);
+    const uint32_t id = pcie::ep_rd32(rc, 0x00u);
+    const uint32_t cls = pcie::ep_rd32(rc, 0x08u);
     if (id == 0xFFFFFFFFu || id == 0u || ((cls >> 8) & 0xFFFFFFu) != 0x010802u) {
         klog("[PI5-NVME] PCIe1 Gen%u x%u endpoint id=0x%08x class=0x%06x is not NVMe\n", link_gen, link_width,
              id, (cls >> 8) & 0xFFFFFFu);
         return false;
     }
 
-    const uint32_t cmd_reg = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x04u);
-    pcie1_cfg_wr32(rc, 1u, 0u, 0u, 0x04u, (cmd_reg & 0xFFFFu) | 0x0006u);
+    const uint32_t cmd_reg = pcie::ep_rd32(rc, 0x04u);
+    pcie::ep_wr32(rc, 0x04u, (cmd_reg & 0xFFFFu) | 0x0006u);
 
-    const uint32_t bar0_lo = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x10u) & ~0xFu;
-    const uint32_t bar0_hi = pcie1_cfg_rd32(rc, 1u, 0u, 0u, 0x14u);
+    const uint32_t bar0_lo = pcie::ep_rd32(rc, 0x10u) & ~0xFu;
+    const uint32_t bar0_hi = pcie::ep_rd32(rc, 0x14u);
     uint64_t bar0_pa = (static_cast<uint64_t>(bar0_hi) << 32) | bar0_lo;
     if (bar0_pa < platform::kPcie1MemBase) bar0_pa = platform::kPcie1MemBase | (bar0_pa & 0xFFFFFFFu);
 

@@ -32,6 +32,7 @@ SOURCES = [
     "vc_mailbox.cpp",
     "rtc_bcm2712.cpp",
     "sdhci_bcm2712.cpp",
+    "pcie_bcm2712.cpp",
     "nvme_bcm2712.cpp",
     "v3d71_hw.cpp",
     "malum_v3d_service.cpp",
