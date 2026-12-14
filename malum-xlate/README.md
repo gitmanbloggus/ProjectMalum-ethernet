@@ -12,7 +12,34 @@
 | `malum_el2.S` / `malum_el2.c` | Minimal EL2 → EL1 drop stub (`HCR_EL2.VM = 0` — strictly disables Stage-2 translation!) |
 | `malum_pack.py` | Packs the DeviceTree (`DT`), TrustCache v2 (`18,870` entries), and translated `vma2` Mach-O into a single Pi 5 netboot/SD `kernel_2712.img` |
 | `malum_audit.py` | Verifies zero untranslated Apple-proprietary encodings, valid branch fixups, and TrustCache sorting |
+| `extract_ipsw.py` | Extracts the `vma2` kernelcache, DeviceTree and TrustCaches (optionally OS/Cryptex images) from a local IPSW into the default `build/` paths the other tools read |
 | `config.pi5.txt` | Raspberry Pi 5 EEPROM/firmware configuration (`arm_64bit=1`, PCIe Gen 3, UART, VideoCore HDMI) |
+
+## Preparing the kernelcache from a local IPSW
+
+Requires Python 3.10+. Run from the repository root.
+
+1. Extract the `vma2` inputs (macOS, or Linux with `liblzfse1` installed):
+
+   ```bash
+   python3 malum-xlate/extract_ipsw.py /path/to/UniversalMac_27.2.1_26B131_Restore.ipsw
+   ```
+
+   This writes `build/downloads/macos27-27.2.1-26B131/` (kernelcache Mach-O, `DeviceTree.vma2macosap.bin`),
+   `build/macos27-rootfs/*.trustcache` and `build/work/vma2_raw.img`, and refuses a kernelcache whose
+   `__TEXT_EXEC` does not match `malum_xlate.py`. Add `--images` for the OS/Cryptex/ramdisk images (~20 GB)
+   and `--decrypt` to decrypt the `.aea` ones (needs network and `liblzfse`; `brew install lzfse` on macOS).
+
+2. Translate and inject the EL1 shim (needs `aarch64-linux-gnu-gcc`, `-objdump`, `-nm` and `-objcopy`;
+   on Raspberry Pi OS: `sudo apt install gcc binutils`):
+
+   ```bash
+   python3 malum-xlate/malum_xlate.py        # build/work/vma2_raw.img -> vma2_arm64.img
+   python3 malum-xlate/inject_el1_shim.py    # vma2_arm64.img -> vma2_arm64_e.img
+   ```
+
+Packing `kernel_2712.img` (`malum_pack.py`) is not yet reproducible from this repository: it imports
+`appledt` and `nvram` modules that are not included.
 
 ## Architectural Guarantees
 
