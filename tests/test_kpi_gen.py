@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -91,6 +92,37 @@ class TestGenVma2Kpi(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("--compile-only", proc.stderr)
+
+
+def chained_image(fmt: int, vtable: list[int]) -> bytes:
+    """Mach-O header + LC_DYLD_CHAINED_FIXUPS (one segment) + vtable at offset 0x200."""
+    fixups_off = 0x100
+    lc = struct.pack("<4I", gen_vma2_kpi.LC_DYLD_CHAINED_FIXUPS, 16, fixups_off, 0x40)
+    header = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 12, 1, len(lc), 0, 0) + lc
+    fixups = struct.pack("<7I", 0, 0x20, 0, 0, 0, 1, 0).ljust(0x20, b"\0")
+    fixups += struct.pack("<2I", 1, 8) + struct.pack("<IHHQQH", 22, 0x4000, fmt, 0, 0, 0)
+    img = bytearray(0x200)
+    img[: len(header)] = header
+    img[fixups_off : fixups_off + len(fixups)] = fixups
+    return bytes(img) + struct.pack("<2Q", 0, 0) + struct.pack(f"<{len(vtable)}Q", *vtable) + bytes(16)
+
+
+class TestChainedVtables(unittest.TestCase):
+    targets = [gen_vma2_kpi.VIRT_BASE + 0x1000 * (i + 1) for i in range(8)]
+
+    def test_kernel_cache_format(self) -> None:
+        raw = [(1 << 63) | (0x5 << 51) | (t - gen_vma2_kpi.VIRT_BASE) for t in self.targets]
+        img = chained_image(gen_vma2_kpi.DYLD_CHAINED_PTR_64_KERNEL_CACHE, raw)
+        self.assertEqual(gen_vma2_kpi.vtable_slots(img, gen_vma2_kpi.VIRT_BASE + 0x200), self.targets)
+
+    def test_arm64e_kernel_format(self) -> None:
+        raw = [((1 << 63) if i % 2 else 0) | (t - gen_vma2_kpi.VIRT_BASE) for i, t in enumerate(self.targets)]
+        img = chained_image(gen_vma2_kpi.DYLD_CHAINED_PTR_ARM64E_KERNEL, raw)
+        self.assertEqual(gen_vma2_kpi.vtable_slots(img, gen_vma2_kpi.VIRT_BASE + 0x200), self.targets)
+
+    def test_unsupported_format_rejected(self) -> None:
+        with self.assertRaises(RuntimeError):
+            gen_vma2_kpi.chained_pointer_format(chained_image(2, self.targets))
 
 
 if __name__ == "__main__":

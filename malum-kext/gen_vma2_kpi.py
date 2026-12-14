@@ -237,11 +237,50 @@ def load_symbols(kc_path: Path) -> tuple[dict[str, int], dict[int, list[str]]]:
     return syms, addr2sym
 
 
+LC_DYLD_CHAINED_FIXUPS = 0x80000034
+DYLD_CHAINED_PTR_ARM64E_KERNEL = 7
+DYLD_CHAINED_PTR_64_KERNEL_CACHE = 8
+
+
+def chained_pointer_format(raw: bytes) -> int | None:
+    """Pointer format from LC_DYLD_CHAINED_FIXUPS, or None if the image has no chained fixups."""
+    ncmds = struct.unpack_from("<I", raw, 16)[0]
+    p = 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<2I", raw, p)
+        if cmd == LC_DYLD_CHAINED_FIXUPS:
+            fixups_off = struct.unpack_from("<I", raw, p + 8)[0]
+            starts = fixups_off + struct.unpack_from("<I", raw, fixups_off + 4)[0]
+            seg_count = struct.unpack_from("<I", raw, starts)[0]
+            formats = {struct.unpack_from("<H", raw, starts + so + 6)[0]
+                       for so in struct.unpack_from(f"<{seg_count}I", raw, starts + 4) if so}
+            if len(formats) != 1:
+                raise RuntimeError(f"Expected one chained pointer format, found {sorted(formats)}")
+            fmt = formats.pop()
+            if fmt not in (DYLD_CHAINED_PTR_ARM64E_KERNEL, DYLD_CHAINED_PTR_64_KERNEL_CACHE):
+                raise RuntimeError(f"Unsupported chained pointer format {fmt}")
+            return fmt
+        p += size
+    return None
+
+
+def decode_chained_ptr(val: int, fmt: int | None) -> int:
+    """VA of a chained-fixup rebase (targets are offsets from the kernelcache base); 0 stays 0."""
+    if fmt is None or val == 0 or (val >> 40) == 0xFFFFFE:
+        return val
+    if fmt == DYLD_CHAINED_PTR_64_KERNEL_CACHE:
+        return VIRT_BASE + (val & 0x3FFFFFFF)
+    if val >> 63:  # ARM64E_KERNEL auth rebase
+        return VIRT_BASE + (val & 0xFFFFFFFF)
+    return VIRT_BASE + (val & ((1 << 43) - 1))
+
+
 def vtable_slots(raw: bytes, base_addr: int, max_slots: int = 560) -> list[int]:
+    fmt = chained_pointer_format(raw)
     off = base_addr - VIRT_BASE + 16  # skip offset-to-top + RTTI
     slots: list[int] = []
     for i in range(max_slots):
-        val = struct.unpack_from("<Q", raw, off + i * 8)[0]
+        val = decode_chained_ptr(struct.unpack_from("<Q", raw, off + i * 8)[0], fmt)
         if i > 5 and (val == 0 or val < 0xfffffe0007000000):
             break
         slots.append(val)
