@@ -16,4 +16,4 @@ bool bring_up_pcie1(MmioRegion &rc, uint8_t max_gen) noexcept;
 uint32_t ep_rd32(MmioRegion &rc, uint16_t off) noexcept;
 void ep_wr32(MmioRegion &rc, uint16_t off, uint32_t val) noexcept;
 
-}  // namespace ravyn::pcie
+} // namespace ravyn::pcie

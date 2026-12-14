@@ -106,6 +106,9 @@ def main() -> None:
         "-O2",
         "-mcpu=cortex-a76",
         "-mgeneral-regs-only",
+        # DMA rings and buffers are ml_io_map()ped as Device memory, where misaligned accesses fault;
+        # without this, clang merges byte loads (e.g. read_le16 at an odd offset) into ldurh.
+        "-mstrict-align",
         "-fno-pic",
         "-fno-pie",
         "-fno-exceptions",

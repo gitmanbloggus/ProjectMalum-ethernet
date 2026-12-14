@@ -95,7 +95,8 @@ void set_outbound_win0(MmioRegion &rc, uint64_t cpu, uint64_t pci, uint64_t size
     rc.wr32(kMemWin0Hi, static_cast<uint32_t>(pci >> 32));
     const uint64_t base_mb = cpu >> 20, limit_mb = (cpu + size - 1u) >> 20;
     rmw(rc, kMemWin0BaseLimit, 0xfff0fff0u,
-        ((static_cast<uint32_t>(base_mb) & 0xfffu) << 4) | ((static_cast<uint32_t>(limit_mb) & 0xfffu) << 20));
+        ((static_cast<uint32_t>(base_mb) & 0xfffu) << 4) |
+            ((static_cast<uint32_t>(limit_mb) & 0xfffu) << 20));
     rmw(rc, kMemWin0BaseHi, 0xffu, static_cast<uint32_t>(base_mb >> 12) & 0xffu);
     rmw(rc, kMemWin0LimitHi, 0xffu, static_cast<uint32_t>(limit_mb >> 12) & 0xffu);
 }
@@ -109,11 +110,11 @@ bool post_setup_bcm2712(MmioRegion &rc) noexcept {
         if (!mdio_write(rc, kRegs[i], kData[i])) return false;
     }
     udelay(200u);
-    rmw(rc, kPlPhyCtl15, 0xffu, 0x12u); /* PM clock period 18.52 ns */
+    rmw(rc, kPlPhyCtl15, 0xffu, 0x12u);              /* PM clock period 18.52 ns */
     rmw(rc, kUbusCtrl, 0u, (1u << 13) | (1u << 19)); /* no UBUS error replies; reads return all-ones */
     rc.wr32(kAxiReadErrorData, 0xffffffffu);
-    rc.wr32(kUbusTimeout, 0x0B2D0000u);           /* ~250 ms */
-    rc.wr32(kRcConfigRetryTimeout, 0x0ABA0000u);  /* ~240 ms */
+    rc.wr32(kUbusTimeout, 0x0B2D0000u);          /* ~250 ms */
+    rc.wr32(kRcConfigRetryTimeout, 0x0ABA0000u); /* ~240 ms */
     rmw(rc, kAxiIntfCtrl, 1u << 7, (1u << 13) | (1u << 12) | (1u << 11));
     if (!(rc.rd32(kAxiIntfCtrl) & (1u << 12))) rmw(rc, kAxiIntfCtrl, 0x3fu, 15u);
     rmw(rc, kMiscCtrl1, 1u << 5, 0u); /* VDM QoS reception off */
@@ -143,17 +144,17 @@ bool configure_endpoint(MmioRegion &rc) noexcept {
     ep_wr32(rc, 0x10u, 0u);
     if (is64) ep_wr32(rc, 0x14u, 0u);
     const uint32_t limit = static_cast<uint32_t>((size - 1u) >> 16) & 0xfff0u;
-    rc.wr32(0x20u, limit << 16);      /* memory base 0, limit covering BAR0 (1 MiB granularity) */
-    rc.wr32(0x24u, 0x0000fff0u);      /* prefetchable window off (base > limit) */
+    rc.wr32(0x20u, limit << 16); /* memory base 0, limit covering BAR0 (1 MiB granularity) */
+    rc.wr32(0x24u, 0x0000fff0u); /* prefetchable window off (base > limit) */
     rc.wr32(0x28u, 0u);
     rc.wr32(0x2cu, 0u);
-    rc.wr32(0x1cu, 0x000000f0u);      /* I/O window off */
-    rmw(rc, 0x04u, 0u, 0x6u);         /* RC: memory space + bus master */
+    rc.wr32(0x1cu, 0x000000f0u); /* I/O window off */
+    rmw(rc, 0x04u, 0u, 0x6u);    /* RC: memory space + bus master */
     klog("[PI5-PCIE] Endpoint BAR0 %s %llu KiB at PCIe 0x0\n", is64 ? "64-bit" : "32-bit", size >> 10);
     return true;
 }
 
-}  // namespace
+} // namespace
 
 uint32_t ep_rd32(MmioRegion &rc, uint16_t off) noexcept {
     rc.wr32(platform::kPcieExtCfgIndex, 1u << 20); /* bus 1, devfn 0 */
@@ -202,10 +203,10 @@ bool bring_up_pcie1(MmioRegion &rc, uint8_t max_gen) noexcept {
         klog("[PI5-PCIE] Controller strapped as endpoint, not root complex\n");
         return false;
     }
-    rmw(rc, kPriv1LinkCap, 0xc00u, 3u << 10);      /* advertise ASPM L0s + L1 */
-    rmw(rc, kPriv1IdVal3, 0xffffffu, 0x060400u);   /* class: PCI-PCI bridge */
+    rmw(rc, kPriv1LinkCap, 0xc00u, 3u << 10);    /* advertise ASPM L0s + L1 */
+    rmw(rc, kPriv1IdVal3, 0xffffffu, 0x060400u); /* class: PCI-PCI bridge */
     set_outbound_win0(rc, platform::kPcie1MemBase, 0u, kOutboundSize);
-    rmw(rc, kVendorSpecificReg1, 0xcu, 0u);        /* little-endian inbound */
+    rmw(rc, kVendorSpecificReg1, 0xcu, 0u); /* little-endian inbound */
     if (!post_setup_bcm2712(rc)) {
         klog("[PI5-PCIE] PHY MDIO write timed out\n");
         return false;
@@ -217,7 +218,8 @@ bool bring_up_pcie1(MmioRegion &rc, uint8_t max_gen) noexcept {
     rmw(rc, kHardDebug, kHdClkreqMask, 0u);
     rmw(rc, kPcieCtrl, 0u, kCtrlPerstb);
     kpi_IOSleep(100u); /* PCIe CEM: 100 ms after PERST# deassertion */
-    for (uint32_t ms = 0; ms < 100u && !link_up(rc); ms += 5u) kpi_IOSleep(5u);
+    for (uint32_t ms = 0; ms < 100u && !link_up(rc); ms += 5u)
+        kpi_IOSleep(5u);
     if (!link_up(rc)) {
         klog("[PI5-PCIE] Link did not train (status=0x%08x)\n", rc.rd32(kPcieStatus));
         return false;
@@ -233,4 +235,4 @@ bool bring_up_pcie1(MmioRegion &rc, uint8_t max_gen) noexcept {
     return configure_endpoint(rc);
 }
 
-}  // namespace ravyn::pcie
+} // namespace ravyn::pcie
