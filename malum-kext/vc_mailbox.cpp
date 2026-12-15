@@ -543,13 +543,13 @@ inline constexpr uint32_t kPwmUpdate = 1u << 31;
 inline constexpr uint32_t kPwmCtrlInv = (1u << 8) | (1u << 0) | (1u << 3); /* FIFO_POP, M/S, inverted */
 inline constexpr uint32_t kPwmRangeCounts = 2078u; /* 41566 ns period at 50 MHz, like Linux */
 
-/* Fan curve from config.txt (fan_temp0..3 / _speed), 3 C hysteresis; level is 0..255.
+/* Fan curve: Pi OS config.txt defaults (fan_temp0..3 / _speed), 3 C hysteresis; level is 0..255.
  * kMinLevel keeps the fan turning gently even when cool. */
 struct Step {
     uint32_t millic;
     uint32_t level;
 };
-inline constexpr Step kCurve[] = {{30000u, 55u}, {36000u, 105u}, {42000u, 175u}, {48000u, 255u}};
+inline constexpr Step kCurve[] = {{50000u, 75u}, {60000u, 125u}, {67500u, 175u}, {75000u, 255u}};
 inline constexpr uint32_t kHystMilliC = 3000u;
 inline constexpr uint32_t kMinLevel = 55u;
 
