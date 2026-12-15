@@ -296,6 +296,13 @@ def find_slot(slots: list[int], addr2sym: dict[int, list[str]], substr: str) -> 
 
 
 
+def find_slot_exact(slots: list[int], addr2sym: dict[int, list[str]], name: str) -> int:
+    for idx, val in enumerate(slots):
+        if name in addr2sym.get(val, ()):
+            return idx
+    raise RuntimeError(f"Could not find vtable slot {name!r}")
+
+
 def find_clock_initialize_calendar(raw: bytes) -> int:
     """Resolve XNU's unexported void clock_initialize_calendar(void) by locating
     the unique ADRP+ADD reference to the string "clock_initialize_calendar" and
@@ -442,6 +449,7 @@ def main() -> None:
             ("kSlotHidNewProductString", 277), ("kSlotHidNewVendorIDNumber", 278),
             ("kSlotHidNewProductIDNumber", 279), ("kSlotHidNewPrimaryUsageNumber", 282),
             ("kSlotHidNewPrimaryUsagePageNumber", 283), ("kSlotHidNewReportDescriptor", 284),
+            ("kSlotHidSetReport", 287), ("kSlotHidSetReportAsync", 298),
             ("kVtableSlotsIORTC", 288),
             ("kSlotRtcGetGMTTimeOfDay", 272), ("kSlotRtcSetGMTTimeOfDay", 273),
             ("kSlotRtcGetUTCTimeOfDay", 274), ("kSlotRtcSetUTCTimeOfDay", 275),
@@ -602,6 +610,11 @@ def main() -> None:
         ("kSlotHidNewPrimaryUsageNumber", find_slot(vt_hid, addr2sym, "21newPrimaryUsageNumberEv")),
         ("kSlotHidNewPrimaryUsagePageNumber", find_slot(vt_hid, addr2sym, "25newPrimaryUsagePageNumberEv")),
         ("kSlotHidNewReportDescriptor", find_slot(vt_hid, addr2sym, "25newPrimaryUsagePageNumberEv") + 1),
+        ("kSlotHidSetReport", find_slot_exact(vt_hid, addr2sym,
+                                              "__ZN11IOHIDDevice9setReportEP18IOMemoryDescriptor15IOHIDReportTypej")),
+        ("kSlotHidSetReportAsync", find_slot_exact(
+            vt_hid, addr2sym,
+            "__ZN11IOHIDDevice9setReportEP18IOMemoryDescriptor15IOHIDReportTypejjP15IOHIDCompletion")),
         ("kSlotMfbGetDisplaySize", find_slot(vt_mfbl, addr2sym, "16get_display_sizeEPjS0_")),
         ("kSlotMfbGetFramebufferId", find_slot(vt_mfbl, addr2sym, "18get_framebuffer_idEv")),
         # IORTC (Raspberry Pi 5 DA9091 PMIC hardware RTC)

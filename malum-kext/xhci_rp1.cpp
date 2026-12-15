@@ -94,6 +94,7 @@ struct alignas(16) ErstEntry {
 
 struct DmaPage {
     IOBufferMemoryDescriptor *md;
+    IOMemoryMap *nc_map; /* uncached alias of md; released before md so the page is unmapped when freed */
     uint8_t *nc_va;
     uint64_t pa;
 };
@@ -111,6 +112,11 @@ struct HidDeviceCtx {
     uint8_t proto; /* 1=keyboard, 2=mouse, 0=generic HID */
     uint8_t tr_pcs;
     uint8_t ep_addr;
+    uint8_t if_num;
+    uint8_t out_report_id;
+    uint8_t out_len;
+    uint8_t out_report[8];
+    volatile bool out_pending; /* set by setReport, sent by the worker loop (SET_REPORT on EP0) */
     uint8_t err_logs;
     uint8_t reset_cc;   /* completion code that halted the endpoint */
     uint8_t fail_count; /* consecutive recoveries without a good report */
@@ -218,7 +224,10 @@ bool alloc_dma_page(DmaPage &pg) noexcept {
     if (!cached) return false;
     mem_zero(cached, kHostPageSize);
     cpu_cache_clean_inv(cached, kHostPageSize);
-    const uintptr_t nc = kpi_ml_io_map(pa, kHostPageSize);
+    constexpr uint32_t kIOMapInhibitCache = 0x100u;
+    pg.nc_map = kpi_IOMemoryDescriptor_map(md, kIOMapInhibitCache);
+    if (!pg.nc_map) return false;
+    const uintptr_t nc = kpi_IOMemoryMap_getVirtualAddress(pg.nc_map);
     if (!nc) return false;
     pg.pa = pa;
     pg.nc_va = reinterpret_cast<uint8_t *>(nc);
@@ -226,6 +235,10 @@ bool alloc_dma_page(DmaPage &pg) noexcept {
 }
 
 void free_dma_page(DmaPage &pg) noexcept {
+    if (pg.nc_map) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(pg.nc_map));
+        pg.nc_map = nullptr;
+    }
     if (pg.md) {
         auto *md = reinterpret_cast<IOMemoryDescriptor *>(pg.md);
         kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
@@ -346,6 +359,35 @@ IOReturn hid_newReportDescriptor(const void *self, IOMemoryDescriptor **out_desc
     return kIOReturnSuccess;
 }
 
+/* Output reports (keyboard LEDs): latch the newest one; the worker loop sends it, so this never takes hc.lock. */
+IOReturn hid_setReport(void *self, IOMemoryDescriptor *report, uint32_t type, uint32_t options) noexcept {
+    HidDeviceCtx *ctx = hid_ctx_of(self);
+    if (!ctx || !report) return kIOReturnBadArgument;
+    if (type != 1u /* kIOHIDReportTypeOutput */) return kIOReturnUnsupported;
+    const IOByteCount len = kpi_IOMemoryDescriptor_getLength(report);
+    if (len == 0u || len > sizeof(ctx->out_report)) return kIOReturnBadArgument;
+    ctx->out_len = static_cast<uint8_t>(kpi_IOMemoryDescriptor_readBytes(report, 0u, ctx->out_report, len));
+    ctx->out_report_id = static_cast<uint8_t>(options & 0xFFu);
+    __asm__ volatile("dmb ish" ::: "memory");
+    ctx->out_pending = true;
+    return kIOReturnSuccess;
+}
+
+struct IOHIDCompletion {
+    void *target;
+    void (*action)(void *target, void *parameter, IOReturn status, uint32_t buffer_size_remaining);
+    void *parameter;
+};
+
+IOReturn hid_setReportAsync(void *self, IOMemoryDescriptor *report, uint32_t type, uint32_t options, uint32_t,
+                            IOHIDCompletion *completion) noexcept {
+    const IOReturn ret = hid_setReport(self, report, type, options);
+    if (completion && completion->action) {
+        completion->action(completion->target, completion->parameter, ret, 0u);
+    }
+    return ret;
+}
+
 bool ensure_hid_classes() noexcept {
     if (g_usb->hid_class_ready) return true;
     IOService *resources = kpi_IOService_getResourceService();
@@ -390,6 +432,8 @@ bool ensure_hid_classes() noexcept {
     set_vslot(g_usb->hid_vptr, kpi::kSlotHidNewPrimaryUsageNumber, hid_newPrimaryUsageNumber);
     set_vslot(g_usb->hid_vptr, kpi::kSlotHidNewPrimaryUsagePageNumber, hid_newPrimaryUsagePageNumber);
     set_vslot(g_usb->hid_vptr, kpi::kSlotHidNewReportDescriptor, hid_newReportDescriptor);
+    set_vslot(g_usb->hid_vptr, kpi::kSlotHidSetReport, hid_setReport);
+    set_vslot(g_usb->hid_vptr, kpi::kSlotHidSetReportAsync, hid_setReportAsync);
 
     g_usb->hid_class_ready = true;
     return true;
@@ -560,6 +604,20 @@ void recover_hid_eps_locked(XhciController &hc) noexcept {
                                    h.ep_addr, 0u, nullptr, nullptr);
         }
         arm_hid_intr_in(hc, h);
+    }
+}
+
+/* SET_REPORT(Output) for reports latched by hid_setReport. */
+void send_hid_output_reports_locked(XhciController &hc) noexcept {
+    for (uint32_t i = 0; i < kMaxHidDevs; ++i) {
+        HidDeviceCtx &h = g_usb->hid[i];
+        if (!h.active || h.hc_idx != hc.idx || !h.out_pending) continue;
+        h.out_pending = false;
+        __asm__ volatile("dmb ish" ::: "memory");
+        uint8_t buf[sizeof(h.out_report)];
+        mem_copy(buf, h.out_report, h.out_len);
+        (void)usb_control_xfer(hc, h.slot_id, 0x21u, 0x09u, static_cast<uint16_t>(0x0200u | h.out_report_id),
+                               h.if_num, h.out_len, buf, nullptr);
     }
 }
 
@@ -922,6 +980,15 @@ void teardown_slot_locked(XhciController &hc, uint8_t slot_id, uint32_t depth = 
     }
     hc.slot_parent[slot_id] = 0u;
 
+    /* Stop the controller using this slot's rings before any of them is freed: until Disable Slot completes it
+     * may still DMA into the endpoint rings and report buffers. */
+    Trb comp{};
+    (void)submit_cmd(hc, 0u, 0u, 0u, (usb::kTrbDisableSlot << 10) | (static_cast<uint32_t>(slot_id) << 24),
+                     comp);
+    auto *dcbaa = reinterpret_cast<volatile uint64_t *>(hc.dcbaa.nc_va);
+    dcbaa[slot_id] = 0ULL;
+    __asm__ volatile("dsb st" ::: "memory");
+
     usb_stor::detach_slot(hc.idx, slot_id);
     for (uint32_t i = 0; i < kMaxHidDevs; ++i) {
         HidDeviceCtx &h = g_usb->hid[i];
@@ -948,12 +1015,6 @@ void teardown_slot_locked(XhciController &hc, uint8_t slot_id, uint32_t depth = 
             free_dma_buffer(b.xfer_buf);
         }
     }
-    Trb comp{};
-    (void)submit_cmd(hc, 0u, 0u, 0u, (usb::kTrbDisableSlot << 10) | (static_cast<uint32_t>(slot_id) << 24),
-                     comp);
-    auto *dcbaa = reinterpret_cast<volatile uint64_t *>(hc.dcbaa.nc_va);
-    dcbaa[slot_id] = 0ULL;
-    __asm__ volatile("dsb st" ::: "memory");
     free_dma_page(hc.dev_ctx[slot_id]);
     free_dma_page(hc.ep0_ring[slot_id]);
 }
@@ -1159,6 +1220,7 @@ void enumerate_device_locked(XhciController &hc, uint32_t port_idx, uint32_t spe
                 h->slot_id = slot_id;
                 h->ep_dci = static_cast<uint8_t>(((ep_addr & 0x0Fu) * 2u) + 1u);
                 h->ep_addr = ep_addr;
+                h->if_num = cur_if_num;
                 h->vid = vid;
                 h->pid = pid;
                 h->ep_mps = ep_mps ? ep_mps : 8u;
@@ -1352,6 +1414,7 @@ void xhci_worker_thread(void *) {
                 }
             }
             recover_hid_eps_locked(hc);
+            send_hid_output_reports_locked(hc);
 
             /* 2. Periodic hot-plug port scan (~250ms) */
             if ((tick & 63u) == 0u) {
