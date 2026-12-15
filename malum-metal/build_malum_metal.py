@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Standalone Universal (arm64 + arm64e USERLAND24) RavynV3DMetal.v3 builder."""
+"""Builds the Universal (arm64 + arm64e USERLAND24) RavynV3DMetal.bundle Metal plugin."""
+import glob
 import os
-import base64
-import bz2
 import hashlib
+import shutil
 import struct
 import subprocess
 from pathlib import Path
@@ -13,6 +13,34 @@ SCRATCH = Path(os.environ.get("MALUM_OUT_DIR", "build/malum-metal"))
 WORK = Path("/tmp/m27_metal_v3")
 INC = WORK / "inc"
 TBD = WORK / "tbd"
+BUNDLE = SCRATCH / "RavynV3DMetal.bundle"
+# Debian/Pi OS ship ld64.lld only under /usr/lib/llvm-N/bin
+LD64 = shutil.which("ld64.lld") or next(iter(sorted(glob.glob("/usr/lib/llvm-*/bin/ld64.lld"), reverse=True)), "ld64.lld")
+INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>RavynV3DMetal</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.ravynos.RavynV3DMetal</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>RavynV3DMetal</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.0</string>
+    <key>CFBundleVersion</key>
+    <string>27</string>
+    <key>NSPrincipalClass</key>
+    <string>RavynV3DMTLDevice</string>
+</dict>
+</plist>
+"""
 
 MATH_H = """#pragma once
 static inline float fabsf(float x) { return __builtin_fabsf(x); }
@@ -336,7 +364,7 @@ size_t strlen(const char *s);
         "-c", str(patched_m), "-o", str(obj),
     ], check=True)
     subprocess.run([
-        "ld64.lld", "-arch", "arm64", "-platform_version", "macos", "15.0", "15.0",
+        LD64, "-arch", "arm64", "-platform_version", "macos", "15.0", "15.0",
         "-fixup_chains", "-bundle", "-adhoc_codesign",
         str(obj),
         str(TBD / "libSystem.B.tbd"),
@@ -353,17 +381,16 @@ size_t strlen(const char *s);
     cd_arm64 = compute_cdhash(arm64_bin.read_bytes()).hex()
     cd_arm64e = compute_cdhash(arm64e_bin.read_bytes()).hex()
 
-    out_v3 = SCRATCH / "RavynV3DMetal.v3"
-    make_universal(arm64_bin, arm64e_bin, out_v3)
-    raw = out_v3.read_bytes()
-    sha = hashlib.sha256(raw).hexdigest()
-    b64 = base64.b64encode(bz2.compress(raw, compresslevel=9)).decode("ascii")
-    out_b64 = SCRATCH / "RavynV3DMetal.v3.bz2.b64"
-    out_b64.write_text(b64)
+    if BUNDLE.exists():
+        shutil.rmtree(BUNDLE)
+    (BUNDLE / "Contents/MacOS").mkdir(parents=True)
+    (BUNDLE / "Contents/Info.plist").write_text(INFO_PLIST)
+    binary = BUNDLE / "Contents/MacOS/RavynV3DMetal"
+    make_universal(arm64_bin, arm64e_bin, binary)
+    binary.chmod(0o755)
 
-    print(f"OUT_SIZE={len(raw)}")
-    print(f"OUT_SHA256={sha}")
-    print(f"B64_SIZE={len(b64)}")
+    print(f"BUNDLE={BUNDLE}")
+    print(f"BINARY_SHA256={hashlib.sha256(binary.read_bytes()).hexdigest()}")
     print(f"CDHASH_ARM64={cd_arm64}")
     print(f"CDHASH_ARM64E={cd_arm64e}")
 
