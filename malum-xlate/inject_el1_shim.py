@@ -329,9 +329,12 @@ def one_time_patches(kc: bytearray, halt_va: int, hw_crypt: bytes) -> None:
     patch(0xFFFFFE0008AACA64, 0x36F80468, (0xD503201F,))
     # IOPCIDevice::extendedFindPCICapability: always walk the real capability list
     patch(0xFFFFFE000952D1B8, 0xB40002C9, (0x14000016,))
-    # SECURITY: SIP off (csr_active_config = 0x1fff), sealed-root hash authentication off, and the
+    # SECURITY: SIP off except the kernel debugger bit (csr_active_config = 0x1ff7; with 0x8 the debug=0x14e
+    # boot-arg takes effect and boot hangs), sealed-root hash authentication off, and the
     # mandatory sealed root snapshot lookup skipped. These remove integrity guarantees of a stock boot.
-    struct.pack_into("<I", kc, off(0xFFFFFE000794A3F8), 0x1FFF)
+    struct.pack_into("<I", kc, off(0xFFFFFE000794A3F8), 0x1FF7)
+    # csr_bootstrap zeroes csr_active_config before reading /chosen/asmb/lp-sip0 (absent here); keep 0x1ff7
+    patch(0xFFFFFE000A84A814, 0xB903FA9F, (0xD503201F,))
     patch(0xFFFFFE0009BCC3EC, 0xD503237F, (0x52800000, 0xD65F03C0))
     patch(0xFFFFFE0009BD431C, 0x360016C0, (0xD503201F,))
     # __darwin_trap_ignition_get_blob: return ENOENT instead of waiting forever for an AVP/SEP blob
