@@ -343,7 +343,9 @@ void compose(uint8_t *fb, const Rect &r) noexcept {
     const uint32_t stride = g_out.stride;
     const uint32_t n = r.x1 - r.x0;
     const Mapped *l0 = g_l0;
-    const Cursor c = g_cur; // snapshot: g_cur.m was seen going null mid-compose (far 0x20 = Mapped::stride)
+    /* A copy, not a reference: every band must see the same cursor (callers hold g_out.lock, which is also
+     * held while program_swap updates g_cur and the surface caches, so the mapping stays valid). */
+    const Cursor c = g_cur;
     const bool cur_on = c.visible && c.m && !c.screen.empty();
     constexpr uint32_t kBand = 16u;
     for (uint32_t y0 = r.y0; y0 < r.y1; y0 += kBand) {
@@ -567,6 +569,9 @@ void program_swap(void *self, void *req) noexcept {
     const uint8_t updates = at<uint8_t>(req, off::kLayerUpdates);
     bool full = false;
     bool cursor = false;
+    /* Layer 0 / cursor state and the surface caches (whose slots get() may evict) change only under the lock
+     * compose() runs under: a cursor update racing a compose left it reading a cleared g_cur.m. */
+    if (g_out.lock) kpi_IOLockLock(g_out.lock);
     if (updates & 1u) {
         if (IOSurface *s = at<IOSurface *>(req, off::kLayer0Surface)) {
             set_layer0(s);
@@ -586,7 +591,6 @@ void program_swap(void *self, void *req) noexcept {
     }
     ++g_swaps;
 
-    if (g_out.lock) kpi_IOLockLock(g_out.lock);
     const uint64_t t0 = now_usec();
     if (!g_out.double_buffered) wait_frame();
     const uint64_t t1 = now_usec();
