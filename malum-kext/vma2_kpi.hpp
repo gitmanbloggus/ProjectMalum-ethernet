@@ -499,6 +499,7 @@ inline void udelay(uint32_t us) noexcept {
 inline void cpu_cache_clean_inv(void *vaddr, size_t len) noexcept {
     uintptr_t p = reinterpret_cast<uintptr_t>(vaddr) & ~63ULL;
     const uintptr_t end = reinterpret_cast<uintptr_t>(vaddr) + len;
+    __asm__ volatile("dsb sy" ::: "memory");
     for (; p < end; p += 64) {
         __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
     }

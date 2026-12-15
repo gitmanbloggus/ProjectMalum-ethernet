@@ -1,0 +1,306 @@
+--- a/air_metal.c	2026-12-14 01:24:23.222826297 -0600
++++ b/air_metal.c	2026-12-14 01:24:23.223219289 -0600
+@@ -104,6 +104,11 @@
+ struct rwa_device {
+    struct pipe_screen *screen;
+    struct pipe_context *pipe;
++   /* Dedicated Gallium context for off-lock shader CSO creation on V3D, where
++    * shader CSOs (struct v3d_uncompiled_shader) are context-independent.
++    * Serialised by compile_pipe_lock so device->pipe stays free for draws. */
++   struct pipe_context *compile_pipe;
++   simple_mtx_t compile_pipe_lock;
+ #ifdef GALLIUM_V3D
+    int drm_fd;
+    driOptionCache option_info;
+@@ -1604,6 +1609,7 @@
+       say(why, why_size, "out of memory making a device");
+       return NULL;
+    }
++   simple_mtx_init(&device->compile_pipe_lock, mtx_plain);
+ #ifdef GALLIUM_V3D
+    device->drm_fd = -1;
+ #endif
+@@ -1687,6 +1693,13 @@
+           device->screen->get_name(device->screen));
+       goto fail;
+    }
++   /* V3D's shader CSOs (struct v3d_uncompiled_shader) hold no context pointer and
++    * compile per-context variants lazily in each context's prog.cache, so creating
++    * them on a second context of the same screen avoids holding the main pipe lock
++    * across multi-second v3d_optimize_nir passes. Created here on the init thread
++    * because v3d_context_create temporarily clears V3D_DEBUG_SHADERDB globally. */
++   if (!strncmp(device->screen->get_name(device->screen), "V3D", 3))
++      device->compile_pipe = device->screen->context_create(device->screen, NULL, 0);
+ 
+    /* The two numbers Metal requires of every pipeline and its own base class answers
+     * with nothing (docs/metal.md 10.8). They are properties of the screen, asked once.
+@@ -1722,6 +1735,8 @@
+    return device;
+ 
+ fail:
++   if (device->compile_pipe)
++      device->compile_pipe->destroy(device->compile_pipe);
+    if (device->pipe)
+       device->pipe->destroy(device->pipe);
+    if (device->screen)
+@@ -1734,6 +1749,7 @@
+    if (device->drm_fd >= 0)
+       (void)dtvdrm_close(device->drm_fd);
+ #endif
++   simple_mtx_destroy(&device->compile_pipe_lock);
+    free(device);
+    glsl_type_singleton_decref();
+    return NULL;
+@@ -1751,6 +1767,8 @@
+    if (device->null_sampler)
+       device->pipe->delete_sampler_state(device->pipe, device->null_sampler);
+    pipe_resource_reference(&device->null_res, NULL);
++   if (device->compile_pipe)
++      device->compile_pipe->destroy(device->compile_pipe);
+    device->pipe->destroy(device->pipe);
+    device->screen->destroy(device->screen);
+ #ifdef GALLIUM_V3D
+@@ -1761,6 +1779,7 @@
+    if (device->drm_fd >= 0)
+       (void)dtvdrm_close(device->drm_fd);
+ #endif
++   simple_mtx_destroy(&device->compile_pipe_lock);
+    free(device);
+    glsl_type_singleton_decref();
+ }
+@@ -7367,7 +7386,8 @@
+  * return a state object and report a bad shader later, at the draw).
+  */
+ static void *
+-make_stage_cso(struct rwa_device *device, nir_shader *nir, uint8_t *sw_pair, char *why, size_t why_size)
++make_stage_cso(struct rwa_device *device, nir_shader *nir, uint8_t *sw_pair,
++               bool off_pipe, char *why, size_t why_size)
+ {
+    nir_shader *clone = nir_shader_clone(NULL, nir);
+    if (!clone) {
+@@ -7484,31 +7504,81 @@
+       }
+    }
+    struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
+-   struct pipe_context *pipe = device->pipe;
+-   void *cso = nir->info.stage == MESA_SHADER_VERTEX
+-                  ? pipe->create_vs_state(pipe, &templ)
+-                  : pipe->create_fs_state(pipe, &templ);
++   bool used_compile_pipe = off_pipe && device->compile_pipe != NULL;
++   void *cso;
++   if (used_compile_pipe) {
++      struct pipe_context *cpipe = device->compile_pipe;
++      simple_mtx_lock(&device->compile_pipe_lock);
++      cso = nir->info.stage == MESA_SHADER_VERTEX
++               ? cpipe->create_vs_state(cpipe, &templ)
++               : cpipe->create_fs_state(cpipe, &templ);
++      simple_mtx_unlock(&device->compile_pipe_lock);
++   } else {
++      struct pipe_context *pipe = device->pipe;
++      if (off_pipe)
++         lib_pipe_enter();
++      cso = nir->info.stage == MESA_SHADER_VERTEX
++               ? pipe->create_vs_state(pipe, &templ)
++               : pipe->create_fs_state(pipe, &templ);
++      if (off_pipe)
++         lib_pipe_leave();
++   }
+    if (!cso)
+       say(why, why_size, "%s would not compile the %s stage",
+           device->screen->get_name(device->screen),
+           nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment");
+    if (cso && cached) {
++      void *dup = NULL;
+       simple_mtx_lock(&stage_cache_lock);
+-      if (device->stage_cache_count == device->stage_cache_cap) {
+-         unsigned cap = MAX2(16, device->stage_cache_cap * 2);
+-         struct stage_cache_entry *grown = realloc(device->stage_cache, cap * sizeof(*grown));
+-         if (grown)
+-            device->stage_cache = grown, device->stage_cache_cap = cap;
+-      }
+-      if (device->stage_cache_count < device->stage_cache_cap) {
+-         struct stage_cache_entry *e = &device->stage_cache[device->stage_cache_count++];
+-         memcpy(e->key, key, sizeof(blake3_hash));
+-         e->cso = cso;
+-         e->refs = 1;
+-         e->stage = nir->info.stage;
+-         memcpy(e->sw_pair, pair, sizeof(pair));
++      for (unsigned i = 0; i < device->stage_cache_count; i++) {
++         struct stage_cache_entry *e = &device->stage_cache[i];
++         if (e->stage == nir->info.stage && memcmp(e->key, key, sizeof(blake3_hash)) == 0) {
++            e->refs++;
++            dup = cso;
++            cso = e->cso;
++            if (device->software && sw_pair)
++               memcpy(sw_pair, e->sw_pair, sizeof(e->sw_pair));
++            break;
++         }
++      }
++      if (!dup) {
++         if (device->stage_cache_count == device->stage_cache_cap) {
++            unsigned cap = MAX2(16, device->stage_cache_cap * 2);
++            struct stage_cache_entry *grown = realloc(device->stage_cache, cap * sizeof(*grown));
++            if (grown)
++               device->stage_cache = grown, device->stage_cache_cap = cap;
++         }
++         if (device->stage_cache_count < device->stage_cache_cap) {
++            struct stage_cache_entry *e = &device->stage_cache[device->stage_cache_count++];
++            memcpy(e->key, key, sizeof(blake3_hash));
++            e->cso = cso;
++            e->refs = 1;
++            e->stage = nir->info.stage;
++            memcpy(e->sw_pair, pair, sizeof(pair));
++         }
+       }
+       simple_mtx_unlock(&stage_cache_lock);
++      if (dup) {
++         if (used_compile_pipe) {
++            struct pipe_context *cpipe = device->compile_pipe;
++            simple_mtx_lock(&device->compile_pipe_lock);
++            if (nir->info.stage == MESA_SHADER_VERTEX)
++               cpipe->delete_vs_state(cpipe, dup);
++            else
++               cpipe->delete_fs_state(cpipe, dup);
++            simple_mtx_unlock(&device->compile_pipe_lock);
++         } else {
++            struct pipe_context *pipe = device->pipe;
++            if (off_pipe)
++               lib_pipe_enter();
++            if (nir->info.stage == MESA_SHADER_VERTEX)
++               pipe->delete_vs_state(pipe, dup);
++            else
++               pipe->delete_fs_state(pipe, dup);
++            if (off_pipe)
++               lib_pipe_leave();
++         }
++      }
+    }
+    return cso;
+ }
+@@ -8848,20 +8918,22 @@
+    /* Compile both stages now. A failure here is a creation failure and says so; the
+     * stages are linked later, at the draw.
+     */
+-   /* From here on the Gallium context is used, and it is the driver's to share (rwa_set_pipe_lock):
+-    * what came before -- the translations and the link, the part that grows with the shader -- ran
+-    * without it, so a draw of another thread was not kept waiting behind it */
+-   lib_pipe_enter();
+-   locked = true;
++   /* Compile both stages without holding the driver's main pipe lock: NIR cloning and
++    * finalisation always run unlocked, and on V3D make_stage_cso compiles on
++    * device->compile_pipe so draws and transfers on device->pipe never wait behind
++    * multi-second v3d_optimize_nir passes. */
+    double t_cso = cost_now_ms();
+    if (device->software)
+       render->sw_fbfetch = fbfetch_mask(fs);
+-   render->fs_cso = make_stage_cso(device, fs, render->frag_sw_pair, why, why_size);
++   render->fs_cso = make_stage_cso(device, fs, render->frag_sw_pair, true, why, why_size);
+    render->times_ms[3] = cost_now_ms() - t_cso;
+-   if (!render->fs_cso)
++   if (!render->fs_cso) {
++      if (render->generated_vertex)
++         ralloc_free(vs);
+       goto fail;
++   }
+    t_cso = cost_now_ms();
+-   render->vs_cso = make_stage_cso(device, vs, render->vert_sw_pair, why, why_size);
++   render->vs_cso = make_stage_cso(device, vs, render->vert_sw_pair, true, why, why_size);
+    render->times_ms[4] = cost_now_ms() - t_cso;
+    /* the generated stage is standalone (not under mem_ctx); the driver has a clone, so
+     * the source is this library's to free either way
+@@ -8902,6 +8974,37 @@
+    if (!blend_state_from_metal(shape, device->screen, &blend, &out.blend_enabled_mask,
+                                &out.color_write_masks, why, why_size))
+       goto fail;
++
++   /* Validate vertex/argbuf metadata before taking the shared Gallium context lock. */
++   out.vertex_attribute_count = render->vstate.count;
++   for (unsigned i = 0; i < render->vstate.count &&
++                        i < ARRAY_SIZE(out.vertex_attribute_index); i++)
++      out.vertex_attribute_index[i] = render->vstate.attribute[i];
++   out.vertex_streams = render->vstate.stream_count;
++   out.vertex_stream_mask = render->vstate.stream_mask;
++
++   const char *fn = render->finfo.entry_point ? render->finfo.entry_point
++                                             : "the fragment function";
++   const char *vn = render->vinfo.entry_point ? render->vinfo.entry_point
++                                              : "the vertex function";
++   if (argbuf_mask_of(&render->finfo, fn, &out.fragment_argbuf_mask, why, why_size) != 0)
++      goto fail;
++   if (!render->generated_vertex &&
++       argbuf_mask_of(&render->vinfo, vn, &out.vertex_argbuf_mask, why, why_size) != 0)
++      goto fail;
++   if (out.vertex_argbuf_mask & out.vertex_stream_mask) {
++      unsigned both = out.vertex_argbuf_mask & out.vertex_stream_mask;
++
++      say(why, why_size, "the vertex descriptor fetches attributes from buffer index %u "
++                         "and %s declares an argument buffer there: Metal has one table "
++                         "behind -setVertexBuffer:offset:atIndex: and an index is either "
++                         "a stream or a set", ffs(both) - 1, vn);
++      goto fail;
++   }
++
++   /* Only the short fixed-function CSO creation and 64-byte quad upload touch device->pipe. */
++   lib_pipe_enter();
++   locked = true;
+    render->blend = device->pipe->create_blend_state(device->pipe, &blend);
+    /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
+     * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
+@@ -9007,46 +9110,11 @@
+    }
+    pipe_buffer_write(device->pipe, render->vbuf, 0, sizeof(rwa_quad_verts),
+                      rwa_quad_verts);
+-
+-   /* What the layout became, for a driver that has to fill the stream slots and for a
+-    * caller that wants to compare the mapping with the shader's own interface rather
+-    * than trust it (air_metal.h).
+-    */
+-   out.vertex_attribute_count = render->vstate.count;
+-   for (unsigned i = 0; i < render->vstate.count &&
+-                        i < ARRAY_SIZE(out.vertex_attribute_index); i++)
+-      out.vertex_attribute_index[i] = render->vstate.attribute[i];
+-   out.vertex_streams = render->vstate.stream_count;
+-   out.vertex_stream_mask = render->vstate.stream_mask;
+-
+-   /* And which buffer indices of each stage are ARGUMENT BUFFERS. Metal's one table per
+-    * stage now holds three things -- a stream, an argument and a set -- and a driver
+-    * that could not tell them apart would hand a set's buffer to a shader expecting a
+-    * constant block. A set at an index the vertex descriptor also fetches from is
+-    * refused below for the same reason an argument at one is.
+-    */
+-   const char *fn = render->finfo.entry_point ? render->finfo.entry_point
+-                                             : "the fragment function";
+-   const char *vn = render->vinfo.entry_point ? render->vinfo.entry_point
+-                                              : "the vertex function";
+-   if (argbuf_mask_of(&render->finfo, fn, &out.fragment_argbuf_mask, why, why_size) != 0)
+-      goto fail;
+-   if (!render->generated_vertex &&
+-       argbuf_mask_of(&render->vinfo, vn, &out.vertex_argbuf_mask, why, why_size) != 0)
+-      goto fail;
+-   if (out.vertex_argbuf_mask & out.vertex_stream_mask) {
+-      unsigned both = out.vertex_argbuf_mask & out.vertex_stream_mask;
+-
+-      say(why, why_size, "the vertex descriptor fetches attributes from buffer index %u "
+-                         "and %s declares an argument buffer there: Metal has one table "
+-                         "behind -setVertexBuffer:offset:atIndex: and an index is either "
+-                         "a stream or a set", ffs(both) - 1, vn);
+-      goto fail;
+-   }
++   lib_pipe_leave();
++   locked = false;
+ 
+    if (info)
+       *info = out;
+-   lib_pipe_leave();
+    if (getenv("RWA_TIMES")) {
+       const double *ms = render->times_ms;
+       fprintf(stderr, "rwa_render_create %s: %.1f ms: fragment %.1f, vertex %.1f, link %.1f, "
+@@ -9209,7 +9277,7 @@
+       b.shader->num_outputs = 1;
+       uint8_t sw_pair[RWA_MAX_TEXTURES] = { 0 };
+       char why[256];
+-      probe_white_cso = make_stage_cso(device, b.shader, sw_pair, why, sizeof(why));
++      probe_white_cso = make_stage_cso(device, b.shader, sw_pair, false, why, sizeof(why));
+       ralloc_free(b.shader);
+    }
+    return probe_white_cso;

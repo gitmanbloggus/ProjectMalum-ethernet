@@ -76,6 +76,8 @@ static struct {
     io_connect_t conn;
     struct KDeviceInfo info;
     uint32_t next_syncobj;
+    unsigned opens; /* malum_drm_open calls not yet closed: every user shares one connection and its BOs,
+                       so only the last close may free them */
     struct bo bos[BO_SLOTS];
 } g = {.lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1, .fd_peer = -1};
 
@@ -123,6 +125,7 @@ int malum_drm_open(void) {
     pthread_mutex_lock(&g.lock);
     if (g.fd >= 0) {
         int fd = g.fd;
+        g.opens++;
         pthread_mutex_unlock(&g.lock);
         return fd;
     }
@@ -161,6 +164,7 @@ int malum_drm_open(void) {
     g.tok_dev = st.st_dev;
     g.tok_ino = st.st_ino;
     g.next_syncobj = 1;
+    g.opens = 1;
     int fd = g.fd;
     pthread_mutex_unlock(&g.lock);
     return fd;
@@ -168,7 +172,10 @@ int malum_drm_open(void) {
 
 void malum_drm_close(int fd) {
     pthread_mutex_lock(&g.lock);
-    if (is_ours(fd)) {
+    if (is_ours(fd) && g.opens > 1) {
+        g.opens--;
+    } else if (is_ours(fd)) {
+        g.opens = 0;
         for (uint32_t i = 0; i < BO_SLOTS; i++) {
             struct bo *b = &g.bos[i];
             if (!b->handle) continue;

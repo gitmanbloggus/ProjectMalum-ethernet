@@ -1,0 +1,31 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -1252,6 +1252,15 @@
+       NIR_PASS(_, nir, widen_16bit);
+       NIR_PASS(_, nir, nir_shader_alu_pass, lp_split_ffma, nir_metadata_control_flow, NULL);
+       NIR_PASS(_, nir, nir_opt_dce);
++   } else if (!strncmp(screen->get_name(screen), "llvmpipe", 8)) {
++      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++         bool fetched = false;
++         NIR_PASS(fetched, nir, nir_shader_intrinsics_pass, sw_fbfetch_instr, nir_metadata_control_flow, NULL);
++         if (fetched) {
++            nir->info.fs.uses_fbfetch_output = false;
++            nir->info.outputs_read = 0;
++         }
++      }
+    }
+    /* A fragment shader's [[position]]: the frontend hands it over as a system-value
+     * variable, because that is the one form both of the drivers behind this library can
+@@ -5357,7 +5366,11 @@
+     * for it or not: see default_sampler() -- softpipe dereferences the state of every
+     * unit the shader touches, so a slot left empty is a crash rather than a default.
+     */
+-   for (unsigned i = 0; i < num_views; i++) {
++   /* llvmpipe holds at most 16 bound sampler states per stage; sw_fbfetch views at
++    * RWA_FBFETCH_UNIT (16+) are sampled with txf only and need no sampler state. */
++   unsigned max_samplers = !strncmp(device->screen->get_name(device->screen), "llvmpipe", 8)
++                           ? MIN2(num_views, 16u) : num_views;
++   for (unsigned i = 0; i < max_samplers; i++) {
+       if (!views[i] || samplers[i])
+          continue;
+       samplers[i] = stage == MESA_SHADER_COMPUTE ? default_sampler(device) : null_sampler(device);

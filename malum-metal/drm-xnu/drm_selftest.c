@@ -138,7 +138,24 @@ int main(void) {
     }
     check(churn_ok, "2000 x CREATE_BO/GEM_CLOSE");
 
+    {
+        /* a second user in the process (rwa_device_open twice) shares the connection; its close must
+         * not free the first one's buffers */
+        struct drm_v3d_create_bo c = {.size = 4096};
+        int bo_ok = drmIoctl(fd, DRM_IOCTL_V3D_CREATE_BO, &c) == 0;
+        int fd2 = malum_drm_open();
+        check(fd2 == fd, "second open shares the connection");
+        malum_drm_close(fd2);
+        struct drm_v3d_mmap_bo m = {.handle = c.handle};
+        check(bo_ok && drmIoctl(fd, DRM_IOCTL_V3D_MMAP_BO, &m) == 0,
+              "first user's BO survives the second close");
+        struct drm_gem_close gc = {.handle = c.handle};
+        if (bo_ok) (void)drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
+    }
+
     malum_drm_close(fd);
+    struct drm_v3d_get_param last = {.param = DRM_V3D_PARAM_SUPPORTS_CSD};
+    check(drmIoctl(fd, DRM_IOCTL_V3D_GET_PARAM, &last) != 0, "the last close ends the connection");
     printf("%s: %d failure(s)\n", failures ? "SELFTEST FAILED" : "SELFTEST PASSED", failures);
     return failures ? 1 : 0;
 }

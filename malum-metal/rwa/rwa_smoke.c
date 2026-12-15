@@ -19,7 +19,10 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
+#ifdef __APPLE__
 #include <mach/arm/thread_status.h>
+#endif
 
 #include "air_metal.h"
 #include "nir_air.h"
@@ -27,11 +30,17 @@
 
 static void crash(int sig, siginfo_t *si, void *uc) {
     char b[240];
+    int n;
+#ifdef __APPLE__
     const ucontext_t *u = uc;
     const _STRUCT_ARM_THREAD_STATE64 *r = &u->uc_mcontext->__ss;
-    int n = snprintf(b, sizeof b, "\nCRASH sig=%d addr=%p pc=%p lr=%p fp=%p\n", sig, si->si_addr,
-                     (void *)arm_thread_state64_get_pc(*r), (void *)arm_thread_state64_get_lr(*r),
-                     (void *)arm_thread_state64_get_fp(*r));
+    n = snprintf(b, sizeof b, "\nCRASH sig=%d addr=%p pc=%p lr=%p fp=%p\n", sig, si->si_addr,
+                 (void *)arm_thread_state64_get_pc(*r), (void *)arm_thread_state64_get_lr(*r),
+                 (void *)arm_thread_state64_get_fp(*r));
+#else
+    (void)uc;
+    n = snprintf(b, sizeof b, "\nCRASH sig=%d addr=%p\n", sig, si->si_addr);
+#endif
     write(1, b, (size_t)n);
     void *bt[40];
     int k = backtrace(bt, 40);
@@ -86,7 +95,7 @@ struct spec {
     void *bc;
     size_t bcsize;
 };
-static struct spec specs[256];
+static struct spec specs[512];
 static unsigned nspecs;
 
 static unsigned hexval(const char *h, uint8_t *out) {
@@ -289,15 +298,15 @@ static int survey(struct rwa_device *dev, const char *libpath, const char *manif
         perror(manifest);
         return 1;
     }
-    char line[4096];
+    char line[8192];
     unsigned npipes = 0, ok = 0, bad = 0;
     while (fgets(line, sizeof line, f)) {
-        char *tok[40];
+        char *tok[160];
         unsigned nt = 0;
-        for (char *p = strtok(line, " \r\n"); p && nt < 40; p = strtok(NULL, " \r\n"))
+        for (char *p = strtok(line, " \r\n"); p && nt < 160; p = strtok(NULL, " \r\n"))
             tok[nt++] = p;
         if (!nt) continue;
-        if (tok[0][0] == 'S' && nt >= 3) {
+        if (tok[0][0] == 'S' && nt >= 3 && nspecs < 512) {
             struct spec *s = &specs[nspecs++];
             snprintf(s->name, sizeof s->name, "%s", tok[1]);
             snprintf(s->base, sizeof s->base, "%s", tok[2]);
@@ -358,7 +367,7 @@ static int survey(struct rwa_device *dev, const char *libpath, const char *manif
                         (struct rwa_vertex_layout){.stride = b, .step_function = c, .step_rate = d};
             }
             if (replay_dir) {
-                if (npipes_t < 200) {
+                if (npipes_t < 512) {
                     struct pipe_ent *pe = &pipes[npipes_t++];
                     snprintf(pe->label, sizeof pe->label, "%s", tok[1]);
                     pe->v = v;
@@ -397,6 +406,9 @@ int main(int argc, char **argv) {
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGABRT, &sa, NULL);
+#ifndef GALLIUM_V3D
+    setenv("RWA_SOFTWARE", "1", 0);
+#endif
     char why[512] = "";
     struct rwa_device *dev = rwa_device_open(why, sizeof why);
     if (!dev) {
@@ -407,7 +419,9 @@ int main(int argc, char **argv) {
     int rc = basic(dev);
     if (argc >= 5 && !strcmp(argv[3], "replay")) {
         replay_dir = argv[4];
-        if (argc >= 6) replay_file = argv[5];
+        for (int i = 5; i < argc && nreplay_files < 64; i++)
+            replay_files[nreplay_files++] = argv[i];
+        if (nreplay_files) replay_file = replay_files[0];
     } else if (argc >= 4)
         draw_label = argv[3];
     if (argc >= 3) rc |= survey(dev, argv[1], argv[2]);

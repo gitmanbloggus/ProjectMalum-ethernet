@@ -1,0 +1,21 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -1355,6 +1355,18 @@
+       }
+       screen->finalize_nir(screen, nir, true);
+    }
++   /* Populate system_values_read for backends (such as V3D) that do not run
++    * nir_shader_gather_info(): V3D checks info.system_values_read to allocate
++    * VPM inputs for vertex_id / instance_id / base_instance. */
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            gl_system_value sv = nir_system_value_from_instr(instr);
++            if (sv != SYSTEM_VALUE_MAX)
++               BITSET_SET(nir->info.system_values_read, sv);
++         }
++      }
++   }
+ }
+ 
+ /* -- function constants: rwa_constants_register ------------------------------------------- */

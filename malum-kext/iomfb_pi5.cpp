@@ -350,12 +350,21 @@ void compose(uint8_t *fb, const Rect &r) noexcept {
         const uint32_t y1 = umin(r.y1, y0 + kBand);
         /* Our mapping of the surface is cacheable while WindowServer (and the GPU) write it through their own
          * mappings: drop any stale lines of this band before reading it. */
+        bool need_dsb = false;
         if (l0 && y0 < l0->height) {
             const uint32_t ly1 = umin(y1, l0->height);
             clean_nodsb(l0->va + static_cast<size_t>(y0) * l0->stride,
                         static_cast<size_t>(ly1 - y0) * l0->stride);
-            dsb();
+            need_dsb = true;
         }
+        if (cur_on && y0 < c.screen.y1 && y1 > c.screen.y0) {
+            const uint32_t cy0 = umax(y0, c.screen.y0);
+            const uint32_t cy1 = umin(y1, c.screen.y1);
+            clean_nodsb(c.m->va + static_cast<size_t>(c.src_y + (cy0 - c.screen.y0)) * c.m->stride,
+                        static_cast<size_t>(cy1 - cy0) * c.m->stride);
+            need_dsb = true;
+        }
+        if (need_dsb) dsb();
         for (uint32_t y = y0; y < y1; ++y) {
             auto *row = reinterpret_cast<uint32_t *>(fb + static_cast<size_t>(y) * stride);
             uint32_t *out = row + r.x0;
