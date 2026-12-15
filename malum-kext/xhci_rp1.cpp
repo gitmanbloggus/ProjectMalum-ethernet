@@ -110,6 +110,12 @@ struct HidDeviceCtx {
     uint16_t report_desc_len;
     uint8_t proto; /* 1=keyboard, 2=mouse, 0=generic HID */
     uint8_t tr_pcs;
+    uint8_t ep_addr;
+    uint8_t err_logs;
+    uint8_t reset_cc;   /* completion code that halted the endpoint */
+    uint8_t fail_count; /* consecutive recoveries without a good report */
+    bool needs_reset;
+    bool got_report;
     uint32_t tr_enq;
     DmaPage ep_ring;
     DmaPage report_buf;
@@ -494,6 +500,8 @@ bool poll_event(XhciController &hc, Trb &out_evt) noexcept {
 }
 
 void arm_hid_intr_in(XhciController &hc, HidDeviceCtx &h) noexcept;
+void reset_halted_ep_locked(XhciController &hc, uint8_t slot_id, uint8_t dci, uint64_t ring_pa, uint32_t enq,
+                            uint8_t pcs) noexcept;
 
 void dispatch_hid_xfer_event_locked(XhciController &hc, const Trb &ev) noexcept {
     const uint8_t slot_id = static_cast<uint8_t>((ev.ctrl >> 24) & 0xFFu);
@@ -502,13 +510,54 @@ void dispatch_hid_xfer_event_locked(XhciController &hc, const Trb &ev) noexcept 
     for (uint32_t i = 0; i < kMaxHidDevs; ++i) {
         HidDeviceCtx &h = g_usb->hid[i];
         if (h.active && h.hc_idx == hc.idx && h.slot_id == slot_id && h.ep_dci == ep_id) {
-            if ((cc == usb::kCompSuccess || cc == usb::kCompShortPkt) && h.iohid_obj && h.report_md) {
-                __asm__ volatile("dsb ld" ::: "memory");
-                (void)kpi_IOHIDDevice_handleReport(h.iohid_obj, h.report_md, 0u, 0u);
+            if (cc == usb::kCompSuccess || cc == usb::kCompShortPkt) {
+                h.fail_count = 0u;
+                if (!h.got_report) {
+                    h.got_report = true;
+                    klog("[RAVYN-USB] xHCI%u slot=%u ep=%u: first HID report\n", hc.idx, slot_id, ep_id);
+                }
+                if (h.iohid_obj && h.report_md) {
+                    __asm__ volatile("dsb ld" ::: "memory");
+                    (void)kpi_IOHIDDevice_handleReport(h.iohid_obj, h.report_md, 0u, 0u);
+                }
+            } else {
+                if (h.err_logs < 8u) {
+                    ++h.err_logs;
+                    klog("[RAVYN-USB] xHCI%u slot=%u ep=%u: HID xfer cc=%u\n", hc.idx, slot_id, ep_id, cc);
+                }
+                /* Recovery runs from the worker loop so command waits never nest */
+                h.reset_cc = static_cast<uint8_t>(cc);
+                h.needs_reset = true;
+                return;
             }
             arm_hid_intr_in(hc, h);
             return;
         }
+    }
+}
+
+bool usb_control_xfer(XhciController &hc, uint8_t slot_id, uint8_t bmReq, uint8_t bReq, uint16_t wVal,
+                      uint16_t wIdx, uint16_t wLen, uint8_t *out_data, uint32_t *out_got) noexcept;
+
+inline constexpr uint8_t kMaxHidRecoveries = 5u;
+
+/* Reset halted HID interrupt endpoints; a STALL (cc=6) also needs CLEAR_FEATURE(ENDPOINT_HALT). */
+void recover_hid_eps_locked(XhciController &hc) noexcept {
+    for (uint32_t i = 0; i < kMaxHidDevs; ++i) {
+        HidDeviceCtx &h = g_usb->hid[i];
+        if (!h.active || h.hc_idx != hc.idx || !h.needs_reset) continue;
+        h.needs_reset = false;
+        if (++h.fail_count > kMaxHidRecoveries) {
+            klog("[RAVYN-USB] xHCI%u slot=%u ep=%u: giving up after %u failed recoveries\n", hc.idx,
+                 h.slot_id, h.ep_dci, kMaxHidRecoveries);
+            continue;
+        }
+        reset_halted_ep_locked(hc, h.slot_id, h.ep_dci, h.ep_ring.pa, h.tr_enq, h.tr_pcs);
+        if (h.reset_cc == usb::kCompStall) {
+            (void)usb_control_xfer(hc, h.slot_id, 0x02u, 1u /* CLEAR_FEATURE */, 0u /* ENDPOINT_HALT */,
+                                   h.ep_addr, 0u, nullptr, nullptr);
+        }
+        arm_hid_intr_in(hc, h);
     }
 }
 
@@ -555,6 +604,17 @@ bool submit_cmd(XhciController &hc, uint32_t p0, uint32_t p1, uint32_t status, u
     return cc == 1u; /* Success */
 }
 
+/* Halted endpoint -> Stopped, and skip to our enqueue pointer (xHCI 4.6.8, 4.6.10). */
+void reset_halted_ep_locked(XhciController &hc, uint8_t slot_id, uint8_t dci, uint64_t ring_pa, uint32_t enq,
+                            uint8_t pcs) noexcept {
+    const uint32_t ep_slot = (static_cast<uint32_t>(dci) << 16) | (static_cast<uint32_t>(slot_id) << 24);
+    Trb comp{};
+    (void)submit_cmd(hc, 0u, 0u, 0u, (usb::kTrbResetEp << 10) | ep_slot, comp);
+    const uint64_t deq = (to_rp1_dma(ring_pa) + static_cast<uint64_t>(enq) * 16u) | (pcs ? 1ULL : 0ULL);
+    (void)submit_cmd(hc, static_cast<uint32_t>(deq & 0xFFFFFFFFULL), static_cast<uint32_t>(deq >> 32), 0u,
+                     (usb::kTrbSetTrDeq << 10) | ep_slot, comp);
+}
+
 uint32_t g_last_ctrl_cc = 0u;
 
 bool usb_control_xfer(XhciController &hc, uint8_t slot_id,
@@ -596,6 +656,9 @@ bool usb_control_xfer(XhciController &hc, uint8_t slot_id,
     const uint32_t cc = (ev.status >> 24) & 0xFFu;
     if (cc != 1u && cc != 13u /* Short Packet */) {
         g_last_ctrl_cc = cc;
+        /* A STALL (e.g. a mouse rejecting SET_IDLE) halts EP0 until reset */
+        reset_halted_ep_locked(hc, slot_id, 1u, hc.ep0_ring[slot_id].pa, hc.ep0_enq[slot_id],
+                               hc.ep0_pcs[slot_id]);
         return false;
     }
     if (wLen > 0u && dir_in && out_data) {
@@ -1093,6 +1156,7 @@ void enumerate_device_locked(XhciController &hc, uint32_t port_idx, uint32_t spe
                 h->port_num = static_cast<uint8_t>(port_idx + 1u);
                 h->slot_id = slot_id;
                 h->ep_dci = static_cast<uint8_t>(((ep_addr & 0x0Fu) * 2u) + 1u);
+                h->ep_addr = ep_addr;
                 h->vid = vid;
                 h->pid = pid;
                 h->ep_mps = ep_mps ? ep_mps : 8u;
@@ -1144,14 +1208,14 @@ void enumerate_device_locked(XhciController &hc, uint32_t port_idx, uint32_t spe
                                 arm_hid_intr_in(hc, *h);
                             }
                         } else {
-                            klog("[RAVYN-USB] xHCI%u slot=%u if#%u: HID CONFIGURE_ENDPOINT failed cc=%u\n", hc.idx,
-                                 slot_id, cur_if_num, (comp.status >> 24) & 0xFFu);
+                            klog("[RAVYN-USB] xHCI%u slot=%u if#%u: HID CONFIGURE_ENDPOINT failed cc=%u\n",
+                                 hc.idx, slot_id, cur_if_num, (comp.status >> 24) & 0xFFu);
                         }
                     }
                 }
                 if (!h->active) {
-                    klog("[RAVYN-USB] xHCI%u slot=%u if#%u: HID not published (repDesc=%uB)\n", hc.idx, slot_id,
-                         cur_if_num, rep_got);
+                    klog("[RAVYN-USB] xHCI%u slot=%u if#%u: HID not published (repDesc=%uB)\n", hc.idx,
+                         slot_id, cur_if_num, rep_got);
                 }
                 in_hid_if = false;
             }
@@ -1285,6 +1349,7 @@ void xhci_worker_thread(void *) {
                     any_event = true;
                 }
             }
+            recover_hid_eps_locked(hc);
 
             /* 2. Periodic hot-plug port scan (~250ms) */
             if ((tick & 63u) == 0u) {
