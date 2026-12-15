@@ -289,7 +289,32 @@ def find_function_by_strings(kc: bytes, needles: tuple[bytes, ...],
     return common.pop()
 
 
-def one_time_patches(kc: bytearray, halt_va: int) -> None:
+HW_CRYPT_VA = 0xFFFFFE00089A88E0
+HW_CRYPT_SIZE = 0x1E0
+HW_CRYPT_CALLS = {  # nop slot -> corecrypto AES-256 routine
+    "bl_enc_key": 0xFFFFFE000A6B6C30,
+    "bl_enc_cbc": 0xFFFFFE000A6B6850,
+    "bl_dec_key": 0xFFFFFE000A6B6CC4,
+    "bl_dec_cbc": 0xFFFFFE000A6B69F0,
+}
+
+
+def assemble_hw_crypt(work: Path) -> bytes:
+    obj, binf = work / "hw_crypt.o", work / "hw_crypt.bin"
+    subprocess.run(["aarch64-linux-gnu-as", "-march=armv8.5-a", str(SRC / "hw_crypt.S"), "-o", str(obj)], check=True)
+    subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", "-j", ".text", str(obj), str(binf)], check=True)
+    syms = {p[2]: int(p[0], 16) for p in (line.split() for line in subprocess.run(
+        ["aarch64-linux-gnu-nm", str(obj)], capture_output=True, text=True, check=True).stdout.splitlines())
+        if len(p) == 3}
+    code = bytearray(binf.read_bytes())
+    if len(code) > HW_CRYPT_SIZE:
+        raise RuntimeError(f"hw_crypt.S is {len(code)} B, max {HW_CRYPT_SIZE}")
+    for sym, target in HW_CRYPT_CALLS.items():
+        struct.pack_into("<I", code, syms[sym], enc_bl(HW_CRYPT_VA + syms[sym], target))
+    return bytes(code) + b"\x1f\x20\x03\xd5" * ((HW_CRYPT_SIZE - len(code)) // 4)
+
+
+def one_time_patches(kc: bytearray, halt_va: int, hw_crypt: bytes) -> None:
     """Boot patches applied once to a fresh kernelcache (not shim relocation)."""
     def patch(va: int, expect: int, new_words: tuple[int, ...]) -> None:
         got = rd32(kc, va)
@@ -320,6 +345,25 @@ def one_time_patches(kc: bytearray, halt_va: int) -> None:
     # Skip blocking SecureRootName/xART callback and ARV rootvp check (ephemeral RestoreRamDisk)
     patch(0xFFFFFE000A474EDC, 0x940D1D9F, (0xD503201F,))
     patch(0xFFFFFE000A475128, 0x35004168, (0xD503201F,))
+    # AppleKeyStore::secureRoot -> false: late_init otherwise blocks holding the workloop, hanging every IOServiceOpen
+    patch(0xFFFFFE00089AE00C, 0xD503237F, (0x52800000, 0xD65F03C0))
+    # AppleVPKeyStore _avp_late_init: skip the unbounded wait for AppleVirtualPlatformSealedRegisters (no Pi equivalent)
+    patch(0xFFFFFE00089A86A8, 0xF0FF52A0, (enc_b(0xFFFFFE00089A86A8, 0xFFFFFE00089A878C),))
+    # AppleVPKeyStore _xart_{seed,seed_storage,seed_status,locker}_call: callPlatformFunction waitForFunction 1 -> 0
+    for va in (0xFFFFFE00089A8B48, 0xFFFFFE00089A8BDC, 0xFFFFFE00089A8C70, 0xFFFFFE00089A8D04):
+        patch(va, 0x52800022, (0x52800002,))
+    # SECURITY: AppleVirtualPlatformXART keeps xART seeds in memory only, with an all-zero derivation key:
+    # skip initialize_key, load and save, which wait forever for IOAESAccelerator and AppleNVMeEAN (absent
+    # on BCM2712) under the xART gate and hang every AppleKeyStore client
+    for va, expect in ((0xFFFFFE0008AAE410, 0x97FFFC78), (0xFFFFFE0008AAE428, 0x97FFFCD0),
+                       (0xFFFFFE0008AAE4C8, 0x97FFFD7D)):
+        patch(va, expect, (0xD503201F,))
+    # AppleImage4::start: skip kmod_expert_finalize, which waits forever for IOAESAccelerator under the expert
+    # lock, so AppleImage4 registers and IOKit can go quiet (InterfaceNamer otherwise times out after 240 s)
+    patch(0xFFFFFE000844379C, 0x94003509, (0xD503201F,))
+    # SECURITY: AppleVPKeyStore _hw_crypt waits forever for IOAESAccelerator; replace it with software
+    # AES keyed by a fixed UID baked into hw_crypt.S, so keybag protection is not device-unique
+    patch(HW_CRYPT_VA, 0xD503245F, struct.unpack(f"<{len(hw_crypt) // 4}I", hw_crypt))
     patch(halt_va, 0xD503237F, HALT_PSCI)  # pacibsp
 
 
@@ -342,7 +386,8 @@ def main() -> None:
     else:
         check_fresh(kc)
         install(kc, shim, syms)
-        one_time_patches(kc, find_function_by_strings(bytes(kc), (b"MACH Reboot\n\0", b"CPU halted\n\0")))
+        one_time_patches(kc, find_function_by_strings(bytes(kc), (b"MACH Reboot\n\0", b"CPU halted\n\0")),
+                         assemble_hw_crypt(args.work_dir))
 
     tmp = args.kc_out.with_name(args.kc_out.name + ".tmp")
     tmp.write_bytes(kc)
