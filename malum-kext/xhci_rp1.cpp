@@ -788,7 +788,7 @@ void configure_and_scan_hub_locked(XhciController &hc, uint8_t hub_slot, uint32_
     const uint8_t nports = hd[2] > 15u ? 15u : hd[2];
     const uint32_t pwr_ms = static_cast<uint32_t>(hd[5]) * 2u + 20u;
 
-    /* Mark slot as a Hub via xHCI EVALUATE_CONTEXT (Hub=1, Number of Ports=nports) */
+    /* Mark slot as a Hub via CONFIGURE_ENDPOINT; xHCI 1.1 EVALUATE_CONTEXT ignores Hub/NumPorts/TTT */
     const uint32_t cs = hc.ctx_size;
     mem_zero(hc.in_ctx.nc_va, 512u);
     auto *icc = reinterpret_cast<volatile uint32_t *>(hc.in_ctx.nc_va + 0u * cs);
@@ -796,11 +796,15 @@ void configure_and_scan_hub_locked(XhciController &hc, uint8_t hub_slot, uint32_
     icc[1] = 0x01u; /* Evaluate Slot Context */
     slot[0] = (1u << 27) | (1u << 26) /* Hub=1 */ | (speed << 20) | (parent_route & 0xFFFFFu);
     slot[1] = ((root_port_idx + 1u) << 16) | (static_cast<uint32_t>(nports) << 24);
+    slot[2] = (speed == 3u) ? ((static_cast<uint32_t>(hd[3] >> 5) & 0x3u) << 16) : 0u; /* TT Think Time */
     __asm__ volatile("dsb st" ::: "memory");
     Trb comp{};
     const uint64_t in_dma = to_rp1_dma(hc.in_ctx.pa);
-    (void)submit_cmd(hc, static_cast<uint32_t>(in_dma & 0xFFFFFFFFULL), static_cast<uint32_t>(in_dma >> 32),
-                     0u, (usb::kTrbEvaluateCtx << 10) | (static_cast<uint32_t>(hub_slot) << 24), comp);
+    if (!submit_cmd(hc, static_cast<uint32_t>(in_dma & 0xFFFFFFFFULL), static_cast<uint32_t>(in_dma >> 32),
+                    0u, (kTrbConfigEp << 10) | (static_cast<uint32_t>(hub_slot) << 24), comp)) {
+        klog("[RAVYN-USB] Hub xHCI%u slot=%u: CONFIGURE_ENDPOINT failed cc=%u\n", hc.idx, hub_slot,
+             (comp.status >> 24) & 0xFFu);
+    }
 
     for (uint8_t p = 1u; p <= nports; ++p) {
         (void)usb_control_xfer(hc, hub_slot, 0x23u, 3u, usb::kHubFeatPortPower, p, 0u, nullptr, nullptr);
@@ -1139,8 +1143,15 @@ void enumerate_device_locked(XhciController &hc, uint32_t port_idx, uint32_t spe
                                 h->active = true;
                                 arm_hid_intr_in(hc, *h);
                             }
+                        } else {
+                            klog("[RAVYN-USB] xHCI%u slot=%u if#%u: HID CONFIGURE_ENDPOINT failed cc=%u\n", hc.idx,
+                                 slot_id, cur_if_num, (comp.status >> 24) & 0xFFu);
                         }
                     }
+                }
+                if (!h->active) {
+                    klog("[RAVYN-USB] xHCI%u slot=%u if#%u: HID not published (repDesc=%uB)\n", hc.idx, slot_id,
+                         cur_if_num, rep_got);
                 }
                 in_hid_if = false;
             }
