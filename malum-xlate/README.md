@@ -14,6 +14,7 @@
 | `malum_audit.py` | Verifies zero untranslated Apple-proprietary encodings, valid branch fixups, and TrustCache sorting |
 | `extract_ipsw.py` | Extracts the `vma2` kernelcache, DeviceTree and TrustCaches (optionally OS/Cryptex images) from a local IPSW into the default `build/` paths the other tools read |
 | `appledt.py` / `nvram.py` | Apple flattened DeviceTree reader/writer and empty CHRP NVRAM bank builder used by `malum_pack.py` (`python3 malum-xlate/appledt.py DT.bin` dumps a DeviceTree) |
+| `build_nvme_image.py` / `gpt.py` | Builds the NVMe disk image on a Mac (see below); `gpt.py` appends the iSC partition to its GPT |
 | `tryboot.txt` | Bootloader config used instead of `config.txt` for one `tryboot` reboot; boots `malum/kernel_2712.img` |
 | `config.pi5.txt` | Raspberry Pi 5 EEPROM/firmware configuration (`arm_64bit=1`, PCIe Gen 3, UART, VideoCore HDMI) |
 
@@ -85,6 +86,73 @@ so the firmware loads it where the packed loader expects it:
 ```
 initramfs ramdisk_gpt.raw 0x08000000
 ```
+
+## Full macOS on the NVMe SSD
+
+On your Mac (needs Xcode's command line tools, `brew install lzfse` and Python's `cryptography` for `--decrypt`):
+
+```bash
+python3 malum-xlate/extract_ipsw.py /path/to/UniversalMac_27.2.1_26B131_Restore.ipsw --images --decrypt
+sudo python3 malum-xlate/build_nvme_image.py --root-ssh-key ~/.ssh/id_ed25519.pub --ip 10.0.2.250/24 --hostname malum --timezone America/Chicago
+gzip -1 -c build/work/malum-nvme.img | ssh PI 'gunzip -c | sudo dd of=/dev/nvme0n1 bs=4M conv=fsync status=progress'
+scp build/work/apfs_grow build/work/apfs_grow_xart PI:ProjectMalum/build/work/
+```
+
+`build_nvme_image.py` writes `build/work/malum-nvme.img` (48 GB sparse): the OS image's APFS container with
+Data, Preboot and VM volumes added, and the SystemOS and AppOS cryptexes in `Preboot/Cryptexes/{OS,App}`. It also:
+
+- adds a 2 GiB iSC container (iSCPreboot, xART, Hardware); without one, `apfs_boot_util` aborts mount-phase-1
+  and launchd panics. The two containers come up as `disk2` and `disk3` in either order from boot to boot,
+  so the commands below select root by role with `--root-dev system` instead of by disk number.
+- seeds Data from the System volume's Data template and volume-groups System and Data with `apfs_grow`
+  (built from `apfs_grow.c`), because diskutil can't group the restore image's System volume. XNU then
+  firmlinks `/private/var`, `/Users` etc. into Data.
+- replaces `/usr/libexec/cc_fips_test` with `/usr/bin/true`: its integrity self-test fails because Malum
+  rewrites PAC instructions in user code pages, and launchd panics on that.
+- disables WindowServer and DumpPanic, which crash-loop until the GPU bundle is installed.
+- with `--root-ssh-key`, enables sshd with that key for root and `UsePAM no` (sshd drops the connection in
+  PAM's account stage here).
+- adds a LaunchDaemon (`local.malum.netsetup`) that runs `networksetup -detectnewhardware` at boot, which
+  creates the Ethernet service so en0 gets a DHCP lease, and with `--hostname` sets the computer, Bonjour
+  and host names (otherwise macOS calls itself `Apple-Virtual-Machine-1`), and with `--timezone` the time
+  zone (otherwise Pacific).
+- with `--ip`, adds a LaunchDaemon (`local.malum.en0`) that also sets that static address on en0, so SSH
+  has a fixed address alongside the DHCP one.
+- builds and installs `apfs_grow` and `apfs_grow_xart` (the second claims `com.apple.private.apfs.xart`) to
+  `/usr/libexec`. `newfs_apfs` can't create the xART volume with its role (role 256 needs that entitlement),
+  so the volume is created role-less and the role is set once on the Pi (below).
+
+The xART role needs the Pi's kernel, so the first boot is a single-user pass. On the Pi, pack with `-s` and
+both tools' CDHashes:
+
+```bash
+python3 malum-xlate/malum_pack.py --trustcaches "$(ls build/macos27-rootfs/*.trustcache | paste -sd, -)" \
+  --extra-bins build/work/apfs_grow,build/work/apfs_grow_xart --root-dev system \
+  --extra-args "ravyn_pi5=1 pi5_pcie_gen=3 -s"
+sudo cp build/work/kernel_2712_macos27.img /boot/firmware/malum/kernel_2712.img
+sudo reboot '0 tryboot'
+```
+
+At the single-user `root#` prompt, check `mount` for which of `disk2`/`disk3` is the iSC container, set the xART role (and group System+Data if the build said it couldn't),
+then reboot. `mount-phase-1`'s abort is non-fatal in single-user, so this pass reaches the prompt:
+
+```bash
+/usr/libexec/apfs_grow_xart setrole disk2s1 1 256
+# only if build_nvme_image.py reported System and Data are NOT volume-grouped:
+/usr/libexec/apfs_grow vgadd disk3s1 0 1
+reboot
+```
+
+Then repack without `-s` and boot; `ssh root@10.0.2.250` comes up on its own:
+
+```bash
+python3 malum-xlate/malum_pack.py --trustcaches "$(ls build/macos27-rootfs/*.trustcache | paste -sd, -)" \
+  --extra-bins build/work/apfs_grow,build/work/apfs_grow_xart --root-dev system \
+  --extra-args "ravyn_pi5=1 pi5_pcie_gen=3"
+sudo cp build/work/kernel_2712_macos27.img /boot/firmware/malum/kernel_2712.img
+sudo reboot '0 tryboot'
+```
+
 
 ## Architectural Guarantees
 
