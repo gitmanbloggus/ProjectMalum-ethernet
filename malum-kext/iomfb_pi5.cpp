@@ -343,7 +343,7 @@ void compose(uint8_t *fb, const Rect &r) noexcept {
     const uint32_t stride = g_out.stride;
     const uint32_t n = r.x1 - r.x0;
     const Mapped *l0 = g_l0;
-    const Cursor &c = g_cur;
+    const Cursor c = g_cur; // snapshot: g_cur.m was seen going null mid-compose (far 0x20 = Mapped::stride)
     const bool cur_on = c.visible && c.m && !c.screen.empty();
     constexpr uint32_t kBand = 16u;
     for (uint32_t y0 = r.y0; y0 < r.y1; y0 += kBand) {
