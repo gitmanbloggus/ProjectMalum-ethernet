@@ -237,86 +237,77 @@ def load_symbols(kc_path: Path) -> tuple[dict[str, int], dict[int, list[str]]]:
     return syms, addr2sym
 
 
-def _mach_o_pointer_formats(raw: bytes) -> tuple[list[tuple[int, int]], dict[int, int]]:
-    """Segment (vmaddr, vmsize) list plus chained-fixup pointer format per segment index."""
+LC_DYLD_CHAINED_FIXUPS = 0x80000034
+DYLD_CHAINED_PTR_ARM64E_KERNEL = 7
+DYLD_CHAINED_PTR_64_KERNEL_CACHE = 8
+
+
+def chained_pointer_format(raw: bytes) -> int | None:
+    """Pointer format from LC_DYLD_CHAINED_FIXUPS, or None if the image has no chained fixups."""
     if len(raw) < 32:
         raise RuntimeError("kernelcache too small for a Mach-O header")
     magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<8I", raw, 0)
     if magic != 0xFEEDFACF:
         raise RuntimeError(f"bad Mach-O magic {magic:#010x} while looking for chained fixups")
-    segments: list[tuple[int, int]] = []
-    formats: dict[int, int] = {}
-    off = 32
+    p = 32
     for _ in range(ncmds):
-        if off + 8 > len(raw):
+        if p + 8 > len(raw):
             raise RuntimeError("truncated Mach-O load command")
-        cmd, cmdsize = struct.unpack_from("<II", raw, off)
-        if cmdsize < 8 or off + cmdsize > len(raw):
+        cmd, size = struct.unpack_from("<2I", raw, p)
+        if size < 8 or p + size > len(raw):
             raise RuntimeError("invalid Mach-O load command size")
-        if cmd == 0x19:  # LC_SEGMENT_64
-            if cmdsize < 72:
-                raise RuntimeError("short LC_SEGMENT_64 command")
-            vmaddr, vmsize = struct.unpack_from("<QQ", raw, off + 24)
-            segments.append((vmaddr, vmsize))
-        elif cmd == 0x80000034:  # LC_DYLD_CHAINED_FIXUPS
-            if cmdsize < 16:
+        if cmd == LC_DYLD_CHAINED_FIXUPS:
+            if size < 16:
                 raise RuntimeError("short LC_DYLD_CHAINED_FIXUPS command")
-            dataoff, datasize = struct.unpack_from("<II", raw, off + 8)
-            if dataoff + 28 > len(raw) or datasize < 28:
+            fixups_off, fixups_size = struct.unpack_from("<II", raw, p + 8)
+            if fixups_size < 28 or fixups_off + fixups_size > len(raw):
                 raise RuntimeError("truncated chained-fixups header")
-            _, starts_off, *_ = struct.unpack_from("<7I", raw, dataoff)
-            starts = dataoff + starts_off
+            starts = fixups_off + struct.unpack_from("<I", raw, fixups_off + 4)[0]
             if starts + 4 > len(raw):
                 raise RuntimeError("truncated chained-fixups starts table")
-            seg_count, = struct.unpack_from("<I", raw, starts)
-            for idx in range(seg_count):
-                entry = starts + 4 + 4 * idx
-                if entry + 4 > len(raw):
+            seg_count = struct.unpack_from("<I", raw, starts)[0]
+            formats = set()
+            for i in range(seg_count):
+                if starts + 8 + i * 4 > len(raw):
                     raise RuntimeError("truncated chained-fixups starts table")
-                rel, = struct.unpack_from("<I", raw, entry)
-                if rel:
-                    seg_starts = starts + rel
-                    if seg_starts + 8 > len(raw):
-                        raise RuntimeError("truncated dyld_chained_starts_in_segment")
-                    pointer_format, = struct.unpack_from("<H", raw, seg_starts + 6)
-                    formats[idx] = pointer_format
-        off += cmdsize
-    return segments, formats
+                so = struct.unpack_from("<I", raw, starts + 4 + i * 4)[0]
+                if not so:
+                    continue
+                entry = starts + so
+                if entry + 8 > len(raw):
+                    raise RuntimeError("truncated dyld_chained_starts_in_segment")
+                formats.add(struct.unpack_from("<H", raw, entry + 6)[0])
+            if len(formats) != 1:
+                raise RuntimeError(f"Expected one chained pointer format, found {sorted(formats)}")
+            fmt = formats.pop()
+            if fmt not in (DYLD_CHAINED_PTR_ARM64E_KERNEL, DYLD_CHAINED_PTR_64_KERNEL_CACHE):
+                raise RuntimeError(f"Unsupported chained pointer format {fmt}")
+            return fmt
+        p += size
+    return None
 
 
-def _decode_vtable_ptr(val: int, pointer_format: int) -> int:
-    # Layouts from dyld's mach-o/fixup-chains.h. Kernelcache vtable entries are
-    # chained-fixup encodings in the file, not plain VAs; bind entries (imports)
-    # do not occur in a prelinked kernelcache and are rejected rather than guessed.
-    if pointer_format == 0:
+def decode_chained_ptr(val: int, fmt: int | None) -> int:
+    """VA of a chained-fixup rebase (targets are offsets from the kernelcache base); 0 stays 0."""
+    if fmt is None or val == 0 or (val >> 40) == 0xFFFFFE:
         return val
-    if pointer_format == 8:  # DYLD_CHAINED_PTR_64_KERNEL_CACHE
+    if fmt == DYLD_CHAINED_PTR_64_KERNEL_CACHE:
         cache_level = (val >> 30) & 0x3
         if cache_level != 0:
             raise RuntimeError(f"unsupported chained-pointer cacheLevel={cache_level} (only 0 is decoded)")
         return VIRT_BASE + (val & ((1 << 30) - 1))
-    if pointer_format == 1:  # DYLD_CHAINED_PTR_ARM64E
-        if (val >> 62) & 1:
-            raise RuntimeError("unsupported chained bind pointer in vtable")
-        if (val >> 63) & 1:  # authenticated rebase: target is a runtime offset
+    if fmt == DYLD_CHAINED_PTR_ARM64E_KERNEL:
+        if val >> 63:  # authenticated rebase: target is a runtime offset
             return VIRT_BASE + (val & 0xFFFFFFFF)
-        return val & ((1 << 43) - 1)
-    if pointer_format in (2, 6):  # DYLD_CHAINED_PTR_64 / _64_OFFSET
-        if val >> 63:
-            raise RuntimeError("unsupported chained bind pointer in vtable")
-        target = val & ((1 << 36) - 1)
-        return target if pointer_format == 2 else VIRT_BASE + target
-    raise RuntimeError(f"unsupported chained pointer_format={pointer_format} in vtable")
+        return VIRT_BASE + (val & ((1 << 43) - 1))
+    raise RuntimeError(f"unsupported chained pointer format {fmt}")
 
 
 def vtable_slots(raw: bytes, base_addr: int, max_slots: int = 560) -> list[int]:
-    segments, formats = _mach_o_pointer_formats(raw)
-    pointer_format = 0
-    for idx, (vmaddr, vmsize) in enumerate(segments):
-        if vmaddr <= base_addr < vmaddr + vmsize:
-            pointer_format = formats.get(idx, 0)
-            break
+    fmt = chained_pointer_format(raw)
     off = base_addr - VIRT_BASE + 16  # skip offset-to-top + RTTI
+    if off < 0:
+        raise RuntimeError(f"vtable {base_addr:#x} is below the kernelcache base")
     slots: list[int] = []
     for i in range(max_slots):
         if off + i * 8 + 8 > len(raw):
@@ -324,7 +315,7 @@ def vtable_slots(raw: bytes, base_addr: int, max_slots: int = 560) -> list[int]:
         raw_val = struct.unpack_from("<Q", raw, off + i * 8)[0]
         if i > 5 and raw_val == 0:
             break
-        val = _decode_vtable_ptr(raw_val, pointer_format)
+        val = decode_chained_ptr(raw_val, fmt)
         if i > 5 and val < 0xFFFFFE0007000000:
             break
         slots.append(val)
@@ -338,6 +329,13 @@ def find_slot(slots: list[int], addr2sym: dict[int, list[str]], substr: str) -> 
                 return idx
     raise RuntimeError(f"Could not find vtable slot matching {substr!r}")
 
+
+
+def find_slot_exact(slots: list[int], addr2sym: dict[int, list[str]], name: str) -> int:
+    for idx, val in enumerate(slots):
+        if name in addr2sym.get(val, ()):
+            return idx
+    raise RuntimeError(f"Could not find vtable slot {name!r}")
 
 
 def find_clock_initialize_calendar(raw: bytes) -> int:
@@ -486,6 +484,7 @@ def main() -> None:
             ("kSlotHidNewProductString", 277), ("kSlotHidNewVendorIDNumber", 278),
             ("kSlotHidNewProductIDNumber", 279), ("kSlotHidNewPrimaryUsageNumber", 282),
             ("kSlotHidNewPrimaryUsagePageNumber", 283), ("kSlotHidNewReportDescriptor", 284),
+            ("kSlotHidSetReport", 287), ("kSlotHidSetReportAsync", 298),
             ("kVtableSlotsIORTC", 288),
             ("kSlotRtcGetGMTTimeOfDay", 272), ("kSlotRtcSetGMTTimeOfDay", 273),
             ("kSlotRtcGetUTCTimeOfDay", 274), ("kSlotRtcSetUTCTimeOfDay", 275),
@@ -646,6 +645,11 @@ def main() -> None:
         ("kSlotHidNewPrimaryUsageNumber", find_slot(vt_hid, addr2sym, "21newPrimaryUsageNumberEv")),
         ("kSlotHidNewPrimaryUsagePageNumber", find_slot(vt_hid, addr2sym, "25newPrimaryUsagePageNumberEv")),
         ("kSlotHidNewReportDescriptor", find_slot(vt_hid, addr2sym, "25newPrimaryUsagePageNumberEv") + 1),
+        ("kSlotHidSetReport", find_slot_exact(vt_hid, addr2sym,
+                                              "__ZN11IOHIDDevice9setReportEP18IOMemoryDescriptor15IOHIDReportTypej")),
+        ("kSlotHidSetReportAsync", find_slot_exact(
+            vt_hid, addr2sym,
+            "__ZN11IOHIDDevice9setReportEP18IOMemoryDescriptor15IOHIDReportTypejjP15IOHIDCompletion")),
         ("kSlotMfbGetDisplaySize", find_slot(vt_mfbl, addr2sym, "16get_display_sizeEPjS0_")),
         ("kSlotMfbGetFramebufferId", find_slot(vt_mfbl, addr2sym, "18get_framebuffer_idEv")),
         # IORTC (Raspberry Pi 5 DA9091 PMIC hardware RTC)

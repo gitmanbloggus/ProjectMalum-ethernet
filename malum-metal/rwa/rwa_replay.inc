@@ -1,37 +1,71 @@
 /*
- * Replay of one WindowServer frame recorded by the Metal plug-in (see malum_cap_* in MalumV3DMetal.m) through the
- * Metal-over-Gallium library: rwa_smoke LIB MANIFEST replay DIR. Included into rwa_smoke.c.
+ * Replay of WindowServer frame(s) recorded by the Metal plug-in (see malum_cap_* in MalumV3DMetal.m) through the
+ * HakiOS/DarwinTV Metal-over-Gallium library (air_metal.c, MIT):
+ *   rwa_smoke LIB MANIFEST replay DIR FRAME1 [FRAME2 ...]
+ *
+ * Persists render targets and textures across command buffers and frames keyed by the plug-in's texture IDs,
+ * handles texture-view swizzles and pixel-format views natively via Gallium sampler views, classifies each render
+ * target as DRAWABLE vs OFFSCREEN from PRESENT markers or render-graph dataflow, and writes PNG outputs.
+ * Included into rwa_smoke.c.
  * SPDX-License-Identifier: MIT
  */
 static const char *replay_dir;
+static const char *replay_files[64];
+static unsigned nreplay_files;
 static const char *replay_file = "frame.txt";
 
 struct pipe_ent {
     char label[160];
     struct spec *v, *fs;
     struct rwa_render_shape shape;
+};
+static struct pipe_ent pipes[512];
+static unsigned npipes_t;
+
+struct rp_rcache {
+    const struct pipe_ent *pe;
+    unsigned fmt;
     struct rwa_render *r;
     struct rwa_render_info info;
+    struct rwa_texture_decl td[16];
+    unsigned ntd;
     int tried;
     char why[600];
 };
-static struct pipe_ent pipes[200];
-static unsigned npipes_t;
+static struct rp_rcache rp_rcaches[512];
+static unsigned rp_nrcache;
 
 struct rtex {
     uint64_t id;
     struct rwa_texture *t;
     unsigned w, h, fmt;
     int is_rt;
+    char blob[96];
+    /* per-frame render-graph classification metadata */
+    unsigned touched_frame;
+    unsigned last_write_pass;
+    unsigned last_read_by_other_pass;
+    int read_by_other_rt;
+    int presented;
+    unsigned draw_count;
 };
-static struct rtex rtexs[400];
+static struct rtex rtexs[1024];
 static unsigned nrtex;
+
+struct rtex_view {
+    uint64_t base_id;
+    unsigned fmt;
+    unsigned sw;
+    struct rwa_texture *t;
+};
+static struct rtex_view rviews[512];
+static unsigned nrview;
 
 struct bufent {
     char name[80];
     struct rwa_buffer *b;
 };
-static struct bufent bufcache[1500];
+static struct bufent bufcache[2048];
 static unsigned nbufcache;
 
 static struct rtex *rt_find(uint64_t id) {
@@ -40,8 +74,37 @@ static struct rtex *rt_find(uint64_t id) {
     return NULL;
 }
 
+static void rviews_drop_for(uint64_t base_id) {
+    unsigned i = 0;
+    while (i < nrview) {
+        if (rviews[i].base_id == base_id) {
+            rwa_texture_destroy(rviews[i].t);
+            rviews[i] = rviews[--nrview];
+        } else {
+            i++;
+        }
+    }
+}
+
+static struct rwa_texture *rt_view_for(struct rtex *base, unsigned fmt, unsigned sw, char *why, size_t ws) {
+    unsigned eff_fmt = fmt ? fmt : base->fmt;
+    if (sw == 0x05040302u) sw = 0;
+    if (eff_fmt == base->fmt && sw == 0) return base->t;
+    for (unsigned i = 0; i < nrview; i++)
+        if (rviews[i].base_id == base->id && rviews[i].fmt == eff_fmt && rviews[i].sw == sw)
+            return rviews[i].t;
+    if (nrview >= 512) {
+        snprintf(why, ws, "texture view cache full");
+        return NULL;
+    }
+    struct rwa_texture *v = rwa_texture_view_swizzle(base->t, eff_fmt, sw, why, ws);
+    if (!v) return NULL;
+    rviews[nrview++] = (struct rtex_view){.base_id = base->id, .fmt = eff_fmt, .sw = sw, .t = v};
+    return v;
+}
+
 static void *blob_load(const char *name, size_t *len) {
-    char path[400];
+    char path[512];
     snprintf(path, sizeof path, "%s/%s", replay_dir, name);
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -71,7 +134,7 @@ static struct rwa_buffer *buf_from_blob(struct rwa_device *dev, const char *name
         memcpy(rwa_buffer_map(b), p, n);
     }
     free(p);
-    if (nbufcache < 1500) {
+    if (nbufcache < 2048) {
         snprintf(bufcache[nbufcache].name, sizeof bufcache[0].name, "%s", name);
         bufcache[nbufcache++].b = b;
     }
@@ -79,10 +142,44 @@ static struct rwa_buffer *buf_from_blob(struct rwa_device *dev, const char *name
 }
 
 static unsigned replay_bpp(unsigned fmt) {
-    if (fmt == 1 || fmt == 10 || fmt == 11) return 1;
-    if (fmt == 30 || fmt == 31) return 2;
-    if (fmt == 115) return 8;
-    return 4;
+    switch (fmt) {
+    case 1:
+    case 10:
+    case 11:
+    case 12:
+    case 13:
+    case 14:
+        return 1;
+    case 20:
+    case 22:
+    case 23:
+    case 24:
+    case 25:
+    case 30:
+    case 31:
+    case 32:
+    case 33:
+    case 34:
+    case 40:
+    case 41:
+    case 42:
+    case 43:
+        return 2;
+    case 110:
+    case 112:
+    case 113:
+    case 114:
+    case 115:
+    case 550:
+    case 551:
+        return 8;
+    case 123:
+    case 124:
+    case 125:
+        return 16;
+    default:
+        return 4;
+    }
 }
 
 static int replay_blob_fits(size_t len, unsigned w, unsigned h, unsigned fmt, unsigned pitch) {
@@ -92,7 +189,10 @@ static int replay_blob_fits(size_t len, unsigned w, unsigned h, unsigned fmt, un
 
 static struct rtex *tex_new(struct rwa_device *dev, uint64_t id, unsigned w, unsigned h, unsigned fmt,
                             int is_rt, char *why, size_t ws) {
-    if (nrtex >= 400) return NULL;
+    if (nrtex >= 1024) {
+        snprintf(why, ws, "texture table full");
+        return NULL;
+    }
     struct rwa_texture_shape sh = {.pixel_format = fmt,
                                    .type = 2,
                                    .width = w,
@@ -105,6 +205,7 @@ static struct rtex *tex_new(struct rwa_device *dev, uint64_t id, unsigned w, uns
     struct rwa_texture *t = rwa_texture_create(dev, &sh, why, ws);
     if (!t) return NULL;
     struct rtex *e = &rtexs[nrtex++];
+    memset(e, 0, sizeof *e);
     e->id = id;
     e->t = t;
     e->w = w;
@@ -112,6 +213,28 @@ static struct rtex *tex_new(struct rwa_device *dev, uint64_t id, unsigned w, uns
     e->fmt = fmt;
     e->is_rt = is_rt;
     return e;
+}
+
+static void tex_replace_res(struct rwa_device *dev, struct rtex *e, unsigned w, unsigned h, unsigned fmt,
+                            int is_rt, char *why, size_t ws) {
+    rwa_finish(dev, why, ws);
+    rviews_drop_for(e->id);
+    rwa_texture_destroy(e->t);
+    struct rwa_texture_shape sh = {.pixel_format = fmt,
+                                   .type = 2,
+                                   .width = w,
+                                   .height = h,
+                                   .depth = 1,
+                                   .array_length = 1,
+                                   .mip_levels = 1,
+                                   .sample_count = 1,
+                                   .usage = 1 | (is_rt ? 4 : 0)};
+    e->t = rwa_texture_create(dev, &sh, why, ws);
+    e->w = w;
+    e->h = h;
+    e->fmt = fmt;
+    e->is_rt = is_rt;
+    e->blob[0] = 0;
 }
 
 static float half_to_f(uint16_t h) {
@@ -148,67 +271,87 @@ struct rp_state {
 };
 
 static unsigned rp_ndraw, rp_ok, rp_nopipe, rp_refused;
-static char rp_sentences[24][200];
-static unsigned rp_sentence_n[24], rp_nsent;
+static char rp_sentences[32][220];
+static unsigned rp_sentence_n[32], rp_nsent;
 
 static void rp_note(const char *label, const char *why) {
-    char key[200];
-    snprintf(key, sizeof key, "%.60s: %.130s", label, why);
+    char key[220];
+    snprintf(key, sizeof key, "%.60s: %.150s", label, why);
     for (unsigned i = 0; i < rp_nsent; i++)
         if (!strcmp(rp_sentences[i], key)) {
             rp_sentence_n[i]++;
             return;
         }
-    if (rp_nsent < 24) {
+    if (rp_nsent < 32) {
         snprintf(rp_sentences[rp_nsent], sizeof rp_sentences[0], "%s", key);
         rp_sentence_n[rp_nsent++] = 1;
     }
 }
 
-/* A texture view's swizzle (MTLTextureSwizzleChannels: Zero 0, One 1, Red 2, Green 3, Blue 4, Alpha 5, one byte per output channel
- * r, g, b, a from the low byte) applied to the texels, giving RGBA8: the library has no texture swizzle, and CoreAnimation reads its
- * RG8 masks through one. NULL when the source format is not one of the few it is used on. */
-static unsigned char *bake_swizzle(const unsigned char *src, unsigned fmt, unsigned w, unsigned h,
-                                   unsigned pitch, unsigned sw) {
-    unsigned bpp = fmt == 1 || fmt == 10 ? 1 : fmt == 30 ? 2 : (fmt == 70 || fmt == 80) ? 4 : 0;
-    if (!bpp) return NULL;
-    unsigned char *out = malloc((size_t)w * h * 4);
-    if (!out) return NULL;
-    for (unsigned y = 0; y < h; y++)
-        for (unsigned x = 0; x < w; x++) {
-            const unsigned char *p = src + (size_t)y * pitch + (size_t)x * bpp;
-            unsigned char c[6] = {0, 255, 0, 0, 0, 255}; /* Zero, One, R, G, B, A */
-            if (fmt == 1)
-                c[5] = p[0];
-            else if (fmt == 10)
-                c[2] = p[0];
-            else if (fmt == 30) {
-                c[2] = p[0];
-                c[3] = p[1];
-            } else if (fmt == 70) {
-                c[2] = p[0];
-                c[3] = p[1];
-                c[4] = p[2];
-                c[5] = p[3];
-            } else {
-                c[2] = p[2];
-                c[3] = p[1];
-                c[4] = p[0];
-                c[5] = p[3];
-            }
-            unsigned char *o = out + ((size_t)y * w + x) * 4;
-            for (int k = 0; k < 4; k++) {
-                unsigned code = (sw >> (8 * k)) & 0xff;
-                o[k] = c[code > 5 ? 2 + k : code];
-            }
-        }
-    return out;
+static struct rwa_texture *rp_dummy_tex(struct rwa_device *dev, unsigned type, unsigned element) {
+    static struct rwa_texture *cache[2][3];
+    unsigned ti = type == 7 ? 1 : 0, ei = element == RWA_ELEMENT_INT    ? 1
+                                          : element == RWA_ELEMENT_UINT ? 2
+                                                                        : 0;
+    if (type != 2 && type != 7) return NULL;
+    if (cache[ti][ei]) return cache[ti][ei];
+    char why[400] = "";
+    unsigned fmt = ei == 1 ? 74 : ei == 2 ? 73 : 70;
+    unsigned n = ti ? 2 : 1;
+    struct rwa_texture_shape sh = {.pixel_format = fmt,
+                                   .type = type,
+                                   .width = n,
+                                   .height = n,
+                                   .depth = ti ? 2 : 1,
+                                   .array_length = 1,
+                                   .mip_levels = 1,
+                                   .sample_count = 1,
+                                   .usage = 1};
+    struct rwa_texture *t = rwa_texture_create(dev, &sh, why, sizeof why);
+    if (!t) return NULL;
+    uint8_t px[2 * 2 * 2 * 4];
+    memset(px, 0, sizeof px);
+    if (ti)
+        for (unsigned z = 0; z < 2; z++)
+            for (unsigned y = 0; y < 2; y++)
+                for (unsigned x = 0; x < 2; x++) {
+                    uint8_t *q = px + ((z * 2 + y) * 2 + x) * 4;
+                    q[0] = x ? 255 : 0;
+                    q[1] = y ? 255 : 0;
+                    q[2] = z ? 255 : 0;
+                    q[3] = 255;
+                }
+    unsigned o3[3] = {0, 0, 0}, s3[3] = {n, n, ti ? 2 : 1};
+    rwa_texture_write(t, 0, 0, o3, s3, px, n * 4, why, sizeof why);
+    return cache[ti][ei] = t;
 }
 
-static void rp_exec(struct rwa_device *dev, struct rp_state *s, struct rtex *cur) {
+static struct rp_rcache *rp_render_for(struct rwa_device *dev, const struct pipe_ent *pe, unsigned fmt) {
+    for (unsigned i = 0; i < rp_nrcache; i++)
+        if (rp_rcaches[i].pe == pe && rp_rcaches[i].fmt == fmt) return &rp_rcaches[i];
+    if (rp_nrcache >= 512) return NULL;
+    struct rp_rcache *rc = &rp_rcaches[rp_nrcache++];
+    memset(rc, 0, sizeof *rc);
+    rc->pe = pe;
+    rc->fmt = fmt;
+    rc->tried = 1;
+    struct rwa_render_shape shape = pe->shape;
+    shape.color_format[0] = fmt;
+    rc->r = rwa_render_create(dev, pe->v->bc, pe->v->bcsize, pe->v->base, pe->fs->bc, pe->fs->bcsize,
+                              pe->fs->base, &shape, &rc->info, rc->why, sizeof rc->why);
+    if (rc->r) {
+        char w2[400] = "";
+        if (rwa_module_textures(dev, pe->fs->bc, pe->fs->bcsize, pe->fs->base, rc->td, 16, &rc->ntd, w2,
+                                sizeof w2))
+            rc->ntd = 0;
+    }
+    return rc;
+}
+
+static void rp_exec(struct rwa_device *dev, struct rp_state *s, struct rtex *cur, unsigned pass_seq) {
     char why[1024] = "";
     rp_ndraw++;
-    struct pipe_ent *pe = NULL;
+    const struct pipe_ent *pe = NULL;
     for (unsigned i = 0; i < npipes_t; i++)
         if (!strcmp(pipes[i].label, s->label)) {
             pe = &pipes[i];
@@ -219,21 +362,15 @@ static void rp_exec(struct rwa_device *dev, struct rp_state *s, struct rtex *cur
         rp_note(s->label, "no pipeline in the manifest");
         return;
     }
-    if (!cur) {
+    if (!cur || !cur->t) {
         rp_refused++;
         rp_note(s->label, "no render target");
         return;
     }
-    if (!pe->tried) {
-        pe->tried = 1;
-        pe->shape.color_format[0] =
-            cur->fmt; /* the pass's own format: a pipeline is made for the attachment it draws to */
-        pe->r = rwa_render_create(dev, pe->v->bc, pe->v->bcsize, pe->v->base, pe->fs->bc, pe->fs->bcsize,
-                                  pe->fs->base, &pe->shape, &pe->info, pe->why, sizeof pe->why);
-    }
-    if (!pe->r) {
+    struct rp_rcache *rc = rp_render_for(dev, pe, cur->fmt);
+    if (!rc || !rc->r) {
         rp_refused++;
-        rp_note(s->label, pe->why);
+        rp_note(s->label, rc ? rc->why : "pipeline cache full");
         return;
     }
 
@@ -274,45 +411,54 @@ static void rp_exec(struct rwa_device *dev, struct rp_state *s, struct rtex *cur
             return;
         }
         struct rtex *e = rt_find(s->ft[i].id);
-        if (!e && s->ft[i].kind == RP_TEXTURE_BLOB) {
-            size_t n = 0;
-            void *p = blob_load(s->ft[i].blob, &n);
-            unsigned fmt = s->ft[i].fmt, pitch = s->ft[i].pitch;
-            unsigned char *baked = NULL;
-            if (!p || !replay_blob_fits(n, s->ft[i].w, s->ft[i].h, fmt, pitch)) {
-                free(p);
-                rp_refused++;
-                rp_note(s->label, "missing or short sampled texture blob");
-                return;
-            }
-            if (s->ft[i].sw && s->ft[i].sw != 0x05040302u) {
-                baked = bake_swizzle(p, fmt, s->ft[i].w, s->ft[i].h, pitch, s->ft[i].sw);
-                if (baked) {
+        if (s->ft[i].kind == RP_TEXTURE_BLOB) {
+            int need_upload = !e || strcmp(e->blob, s->ft[i].blob) != 0 || e->w != s->ft[i].w ||
+                              e->h != s->ft[i].h || e->fmt != s->ft[i].fmt;
+            /* If this ID is already a live GPU render target from an earlier pass/frame and
+             * RWA_REPLAY_PERSIST_RT=1 is set, sample the GPU RT instead of stale CPU blob. */
+            if (e && e->is_rt && getenv("RWA_REPLAY_PERSIST_RT") && atoi(getenv("RWA_REPLAY_PERSIST_RT")))
+                need_upload = 0;
+            if (need_upload) {
+                size_t n = 0;
+                void *p = blob_load(s->ft[i].blob, &n);
+                unsigned fmt = s->ft[i].fmt, pitch = s->ft[i].pitch;
+                if (!p || !replay_blob_fits(n, s->ft[i].w, s->ft[i].h, fmt, pitch)) {
                     free(p);
-                    p = baked;
-                    fmt = 70;
-                    pitch = s->ft[i].w * 4;
+                    rp_refused++;
+                    rp_note(s->label, "missing or short sampled texture blob");
+                    return;
                 }
-            }
-            e = tex_new(dev, s->ft[i].id, s->ft[i].w, s->ft[i].h, fmt, 0, why, sizeof why);
-            if (!e) {
+                if (!e) {
+                    e = tex_new(dev, s->ft[i].id, s->ft[i].w, s->ft[i].h, fmt, 0, why, sizeof why);
+                    if (!e) {
+                        free(p);
+                        rp_refused++;
+                        rp_note(s->label, why);
+                        return;
+                    }
+                } else if (e->w != s->ft[i].w || e->h != s->ft[i].h || e->fmt != fmt) {
+                    tex_replace_res(dev, e, s->ft[i].w, s->ft[i].h, fmt, 0, why, sizeof why);
+                    if (!e->t) {
+                        free(p);
+                        rp_refused++;
+                        rp_note(s->label, why);
+                        return;
+                    }
+                } else {
+                    rwa_finish(dev, why, sizeof why);
+                }
+                unsigned o3[3] = {0, 0, 0}, s3[3] = {e->w, e->h, 1};
+                int wrc = rwa_texture_write(e->t, 0, 0, o3, s3, p, pitch, why, sizeof why);
                 free(p);
-                rp_refused++;
-                rp_note(s->label, why);
-                return;
-            }
-            unsigned o3[3] = {0, 0, 0}, s3[3] = {e->w, e->h, 1};
-            int rc = rwa_texture_write(e->t, 0, 0, o3, s3, p, pitch, why, sizeof why);
-            free(p);
-            if (rc) {
-                rwa_texture_destroy(e->t);
-                nrtex--;
-                rp_refused++;
-                rp_note(s->label, why);
-                return;
+                if (wrc) {
+                    rp_refused++;
+                    rp_note(s->label, why);
+                    return;
+                }
+                snprintf(e->blob, sizeof e->blob, "%s", s->ft[i].blob);
             }
         }
-        if (!e || (s->ft[i].kind == RP_TEXTURE_TARGET && !e->is_rt)) {
+        if (!e || !e->t || (s->ft[i].kind == RP_TEXTURE_TARGET && !e->is_rt)) {
             rp_refused++;
             snprintf(why, sizeof why,
                      "texture slot %u refers to render target %llu with no recorded producer", i,
@@ -320,8 +466,33 @@ static void rp_exec(struct rwa_device *dev, struct rp_state *s, struct rtex *cur
             rp_note(s->label, why);
             return;
         }
-        ftex[i] = e->t;
-        nft = i + 1;
+        if (e->is_rt && e->id != cur->id) {
+            e->read_by_other_rt = 1;
+            e->last_read_by_other_pass = pass_seq;
+        }
+        unsigned view_fmt = s->ft[i].kind == RP_TEXTURE_TARGET ? s->ft[i].fmt : 0;
+        struct rwa_texture *sampled = rt_view_for(e, view_fmt, s->ft[i].sw, why, sizeof why);
+        if (!sampled) {
+            rp_refused++;
+            rp_note(s->label, why);
+            return;
+        }
+        ftex[i] = sampled;
+        if (i + 1 > nft) nft = i + 1;
+    }
+    for (unsigned k = 0; k < rc->ntd; k++) {
+        unsigned ix = rc->td[k].index;
+        if (ix >= 32) continue;
+        unsigned ty = rc->td[k].type_known ? rc->td[k].type : 2;
+        if (ftex[ix] && ty == 2) continue;
+        struct rwa_texture *dt = rp_dummy_tex(dev, ty, rc->td[k].element);
+        if (!dt) {
+            rp_refused++;
+            rp_note(s->label, "unsupported texture kind");
+            return;
+        }
+        ftex[ix] = dt;
+        if (ix + 1 > nft) nft = ix + 1;
     }
     struct rwa_sampler *fsmp[16] = {0};
     static struct rwa_sampler *dflt;
@@ -337,7 +508,7 @@ static void rp_exec(struct rwa_device *dev, struct rp_state *s, struct rtex *cur
                                        .lod_max = 1000};
         dflt = rwa_sampler_create(dev, &ss, why, sizeof why);
     }
-    unsigned ns = pe->info.fragment_samplers > 16 ? 16 : pe->info.fragment_samplers;
+    unsigned ns = rc->info.fragment_samplers > 16 ? 16 : rc->info.fragment_samplers;
     for (unsigned i = 0; i < ns; i++)
         fsmp[i] = dflt;
 
@@ -372,35 +543,114 @@ static void rp_exec(struct rwa_device *dev, struct rp_state *s, struct rtex *cur
     }
     if (s->have_vp) d.viewport = s->vp;
     if (s->have_sc) d.scissor = s->sc;
-    if (rwa_render_draw(pe->r, &d, why, sizeof why)) {
+    if (rwa_render_draw(rc->r, &d, why, sizeof why)) {
         rp_refused++;
         rp_note(s->label, why);
         return;
     }
+    cur->draw_count++;
     rp_ok++;
 }
 
-static void rp_dump(struct rwa_device *dev) {
+static void rp_put_be32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+static int rp_png_chunk(FILE *f, const char tag[4], const unsigned char *data, uint32_t len) {
+    unsigned char hdr[8], crcbuf[4];
+    rp_put_be32(hdr, len);
+    memcpy(hdr + 4, tag, 4);
+    uLong crc = crc32(0L, Z_NULL, 0);
+    crc = crc32(crc, (const Bytef *)tag, 4);
+    if (len) crc = crc32(crc, (const Bytef *)data, len);
+    rp_put_be32(crcbuf, (uint32_t)crc);
+    return fwrite(hdr, 1, 8, f) == 8 && (!len || fwrite(data, 1, len, f) == len) &&
+                   fwrite(crcbuf, 1, 4, f) == 4
+               ? 0
+               : -1;
+}
+
+static int rp_write_png_rgb(const char *path, unsigned w, unsigned h, const unsigned char *rgb) {
+    size_t row = 1 + (size_t)w * 3, raw_len = row * h;
+    unsigned char *raw = malloc(raw_len);
+    if (!raw) return -1;
+    for (unsigned y = 0; y < h; y++) {
+        raw[y * row] = 0;
+        memcpy(raw + y * row + 1, rgb + (size_t)y * w * 3, (size_t)w * 3);
+    }
+    uLongf zlen = compressBound((uLong)raw_len);
+    unsigned char *zbuf = malloc(zlen);
+    if (!zbuf) {
+        free(raw);
+        return -1;
+    }
+    int zrc = compress2(zbuf, &zlen, raw, (uLong)raw_len, 1);
+    free(raw);
+    if (zrc != Z_OK) {
+        free(zbuf);
+        return -1;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        free(zbuf);
+        return -1;
+    }
+    static const unsigned char sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    unsigned char ihdr[13] = {0};
+    rp_put_be32(ihdr, w);
+    rp_put_be32(ihdr + 4, h);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    int rc = fwrite(sig, 1, 8, f) == 8 && rp_png_chunk(f, "IHDR", ihdr, 13) == 0 &&
+                     rp_png_chunk(f, "IDAT", zbuf, (uint32_t)zlen) == 0 &&
+                     rp_png_chunk(f, "IEND", NULL, 0) == 0
+                 ? 0
+                 : -1;
+    fclose(f);
+    free(zbuf);
+    return rc;
+}
+
+/* Classify an RT touched in this frame:
+ *   1 = DRAWABLE (explicitly PRESENTed, or a render-graph sink whose final write was never
+ *       consumed as an input texture by a subsequent pass targeting a different RT)
+ *   0 = OFFSCREEN intermediate layer (consumed by another RT after its final write) */
+static int rp_rt_is_sink(const struct rtex *e) {
+    if (e->presented) return 1;
+    return !e->read_by_other_rt || e->last_write_pass > e->last_read_by_other_pass;
+}
+
+static int rp_rt_rank_better(const struct rtex *a, const struct rtex *b) {
+    if (a->presented != b->presented) return a->presented > b->presented;
+    int sa = rp_rt_is_sink(a), sb = rp_rt_is_sink(b);
+    if (sa != sb) return sa > sb;
+    if (a->last_write_pass != b->last_write_pass) return a->last_write_pass > b->last_write_pass;
+    return (uint64_t)a->w * a->h > (uint64_t)b->w * b->h;
+}
+
+static void rp_dump(struct rwa_device *dev, unsigned frame_idx) {
     char why[300] = "";
     if (rwa_finish(dev, why, sizeof why)) printf("replay finish: %s\n", why);
     const char *out_dir = getenv("RWA_REPLAY_OUT");
     if (!out_dir || !*out_dir) out_dir = "/private/tmp";
-    unsigned shown = 0;
-    /* the three largest render targets, as PPM */
-    unsigned order[400], n = 0;
+    unsigned order[1024], n = 0;
     for (unsigned i = 0; i < nrtex; i++)
-        if (rtexs[i].is_rt) order[n++] = i;
+        if (rtexs[i].is_rt && rtexs[i].touched_frame == frame_idx) order[n++] = i;
     for (unsigned a = 0; a < n; a++)
         for (unsigned b = a + 1; b < n; b++)
-            if ((uint64_t)rtexs[order[b]].w * rtexs[order[b]].h >
-                (uint64_t)rtexs[order[a]].w * rtexs[order[a]].h) {
+            if (rp_rt_rank_better(&rtexs[order[b]], &rtexs[order[a]])) {
                 unsigned t = order[a];
                 order[a] = order[b];
                 order[b] = t;
             }
-    for (unsigned k = 0; k < n && shown < 4; k++) {
+    unsigned shown = 0;
+    for (unsigned k = 0; k < n && shown < 8; k++) {
         struct rtex *e = &rtexs[order[k]];
-        unsigned bpp = e->fmt == 115 ? 8 : 4;
+        const char *role = (k == 0 && rp_rt_is_sink(e)) ? "DRAWABLE" : "OFFSCREEN";
+        unsigned bpp = replay_bpp(e->fmt);
         unsigned char *px = malloc((size_t)e->w * e->h * bpp);
         unsigned o3[3] = {0, 0, 0}, s3[3] = {e->w, e->h, 1};
         if (!px || rwa_texture_read(e->t, 0, 0, o3, s3, px, e->w * bpp, why, sizeof why)) {
@@ -409,56 +659,75 @@ static void rp_dump(struct rwa_device *dev) {
             continue;
         }
         char path[512];
-        int len = snprintf(path, sizeof path, "%s/rwa_replay_%s_%u.ppm", out_dir, replay_file, shown);
+        int len = snprintf(path, sizeof path, "%s/rwa_replay_%s_%u.png", out_dir, replay_file, shown);
         if (len < 0 || (size_t)len >= sizeof path) {
-            printf("replay output path is too long\n");
             free(px);
             return;
         }
-        FILE *f = fopen(path, "wb");
-        if (f) {
-            fprintf(f, "P6\n%u %u\n255\n", e->w, e->h);
+        unsigned char *rgb = malloc((size_t)e->w * e->h * 3);
+        if (rgb) {
             for (unsigned i = 0; i < e->w * e->h; i++) {
-                unsigned char rgb[3];
-                if (e->fmt == 115) {
-                    const uint16_t *h = (const uint16_t *)(px + i * 8);
+                unsigned char *o = rgb + (size_t)i * 3;
+                if (e->fmt == 115 || e->fmt == 550 || e->fmt == 551) {
+                    const uint16_t *h = (const uint16_t *)(px + (size_t)i * 8);
                     for (int c = 0; c < 3; c++) {
                         float v = half_to_f(h[c]);
                         v = v < 0 ? 0 : v > 1 ? 1 : v;
-                        rgb[c] = (unsigned char)(v * 255.0f + 0.5f);
+                        o[c] = (unsigned char)(v * 255.0f + 0.5f);
                     }
                 } else if (e->fmt == 70 || e->fmt == 71) {
-                    rgb[0] = px[i * 4];
-                    rgb[1] = px[i * 4 + 1];
-                    rgb[2] = px[i * 4 + 2];
+                    o[0] = px[i * 4];
+                    o[1] = px[i * 4 + 1];
+                    o[2] = px[i * 4 + 2];
+                } else if (bpp == 1) {
+                    o[0] = o[1] = o[2] = px[i];
+                } else if (bpp == 2) {
+                    o[0] = px[i * 2];
+                    o[1] = px[i * 2 + 1];
+                    o[2] = 0;
                 } else {
-                    rgb[0] = px[i * 4 + 2];
-                    rgb[1] = px[i * 4 + 1];
-                    rgb[2] = px[i * 4];
+                    o[0] = px[i * 4 + 2];
+                    o[1] = px[i * 4 + 1];
+                    o[2] = px[i * 4];
                 }
-                fwrite(rgb, 1, 3, f);
             }
-            fclose(f);
-            printf("replay wrote %s (%ux%u fmt %u)\n", path, e->w, e->h, e->fmt);
-            shown++;
+            if (rp_write_png_rgb(path, e->w, e->h, rgb) == 0) {
+                printf("replay wrote %s (%ux%u fmt %u rt=%llu [%s] draws=%u)\n", path, e->w, e->h, e->fmt,
+                       (unsigned long long)e->id, role, e->draw_count);
+                shown++;
+            } else {
+                printf("replay png write failed: %s\n", path);
+            }
+            free(rgb);
         }
         free(px);
     }
 }
 
-static void replay(struct rwa_device *dev) {
-    char path[400], line[2048], why[600] = "";
-    snprintf(path, sizeof path, "%s/%s", replay_dir, replay_file);
+static void replay_one(struct rwa_device *dev, const char *fname, unsigned frame_idx) {
+    replay_file = fname;
+    rp_ndraw = rp_ok = rp_nopipe = rp_refused = rp_nsent = 0;
+    for (unsigned i = 0; i < nrtex; i++) {
+        rtexs[i].last_write_pass = 0;
+        rtexs[i].last_read_by_other_pass = 0;
+        rtexs[i].read_by_other_rt = 0;
+        rtexs[i].presented = 0;
+        rtexs[i].draw_count = 0;
+    }
+
+    char path[512], line[2048], why[600] = "";
+    snprintf(path, sizeof path, "%s/%s", replay_dir, fname);
     FILE *f = fopen(path, "r");
     if (!f) {
         perror(path);
         return;
     }
+    int persist_rt = getenv("RWA_REPLAY_PERSIST_RT") && atoi(getenv("RWA_REPLAY_PERSIST_RT"));
     struct rp_state s;
     memset(&s, 0, sizeof s);
     struct rtex *cur = NULL;
     unsigned npass = 0, pitch = 0;
-    int awaiting_init = 0;
+    int awaiting_init = 0, cur_was_fresh = 0;
     while (fgets(line, sizeof line, f)) {
         char *t[24];
         unsigned nt = 0;
@@ -476,6 +745,10 @@ static void replay(struct rwa_device *dev) {
                      load = (unsigned)atoi(t[6]);
             cur = rt_find(id);
             int fresh = 0;
+            if (cur && (cur->w != w || cur->h != h || cur->fmt != fmt)) {
+                tex_replace_res(dev, cur, w, h, fmt, 1, why, sizeof why);
+                fresh = 1;
+            }
             if (!cur) {
                 cur = tex_new(dev, id, w, h, fmt, 1, why, sizeof why);
                 fresh = 1;
@@ -485,6 +758,9 @@ static void replay(struct rwa_device *dev) {
                 }
             }
             cur->is_rt = 1;
+            cur->touched_frame = frame_idx;
+            cur->last_write_pass = npass;
+            cur_was_fresh = fresh;
             pitch = (unsigned)strtoul(t[5], NULL, 10);
             awaiting_init = fresh && load == 1;
             struct rwa_texture *const col[1] = {cur->t};
@@ -495,15 +771,29 @@ static void replay(struct rwa_device *dev) {
                     printf("PASS clear: %s\n", why);
             }
         } else if (!strcmp(t[0], "RTINIT") && nt >= 2 && cur) {
+            awaiting_init = 0;
+            if (!cur_was_fresh && persist_rt) {
+                /* Preserve GPU-rendered contents from an earlier frame in continuous replay mode. */
+                continue;
+            }
             size_t n = 0;
             void *p = blob_load(t[1], &n);
-            awaiting_init = 0;
             unsigned o3[3] = {0, 0, 0}, s3[3] = {cur->w, cur->h, 1};
             if (!p || !replay_blob_fits(n, cur->w, cur->h, cur->fmt, pitch))
                 rp_note("pass load", "missing or short initial render-target blob");
             else if (rwa_texture_write(cur->t, 0, 0, o3, s3, p, pitch, why, sizeof why))
                 rp_note("pass load", why);
             free(p);
+        } else if (!strcmp(t[0], "PRESENT") && nt >= 2) {
+            uint64_t id = strtoull(t[1], NULL, 10);
+            struct rtex *pt = rt_find(id);
+            if (pt) {
+                pt->presented = 1;
+                pt->touched_frame = frame_idx;
+            }
+        } else if (!strcmp(t[0], "CB_END")) {
+            /* Command-buffer boundary: flush queued GPU work so subsequent CBs see finished RTs. */
+            rwa_finish(dev, why, sizeof why);
         } else if (!strcmp(t[0], "DRAW") && nt >= 11) {
             memset(&s, 0, sizeof s);
             snprintf(s.label, sizeof s.label, "%s", t[1]);
@@ -532,9 +822,11 @@ static void replay(struct rwa_device *dev) {
             if (!strcmp(t[2], "RT") && nt >= 4) {
                 s.ft[i].kind = RP_TEXTURE_TARGET;
                 s.ft[i].id = strtoull(t[3], NULL, 10);
-            } else if (!strcmp(t[2], "NONE"))
+                s.ft[i].sw = nt >= 5 ? (unsigned)strtoul(t[4], NULL, 10) : 0;
+                s.ft[i].fmt = nt >= 6 ? (unsigned)strtoul(t[5], NULL, 10) : 0;
+            } else if (!strcmp(t[2], "NONE")) {
                 s.ft[i].kind = RP_TEXTURE_UNCAPTURED;
-            else if (!strcmp(t[2], "TX") && nt >= 10) {
+            } else if (!strcmp(t[2], "TX") && nt >= 10) {
                 s.ft[i].sw = nt >= 11 ? (unsigned)strtoul(t[10], NULL, 10) : 0;
                 s.ft[i].kind = RP_TEXTURE_BLOB;
                 s.ft[i].id = strtoull(t[3], NULL, 10);
@@ -546,14 +838,23 @@ static void replay(struct rwa_device *dev) {
                 snprintf(s.ft[i].alpha, 96, "%s", t[9]);
             }
         } else if (!strcmp(t[0], "END")) {
-            rp_exec(dev, &s, cur);
+            rp_exec(dev, &s, cur, npass);
         }
     }
     if (awaiting_init) rp_note("pass load", "initial render-target contents were not captured");
     fclose(f);
-    printf("replay: %u passes, %u draws: %u drawn, %u without a pipeline, %u refused\n", npass, rp_ndraw,
-           rp_ok, rp_nopipe, rp_refused);
+    printf("replay %s: %u passes, %u draws: %u drawn, %u without a pipeline, %u refused\n", fname, npass,
+           rp_ndraw, rp_ok, rp_nopipe, rp_refused);
     for (unsigned i = 0; i < rp_nsent; i++)
         printf("  x%u  %s\n", rp_sentence_n[i], rp_sentences[i]);
-    rp_dump(dev);
+    rp_dump(dev, frame_idx);
+}
+
+static void replay(struct rwa_device *dev) {
+    if (!nreplay_files) {
+        replay_files[0] = replay_file;
+        nreplay_files = 1;
+    }
+    for (unsigned i = 0; i < nreplay_files; i++)
+        replay_one(dev, replay_files[i], i + 1);
 }

@@ -15,6 +15,7 @@
 
 #include "eth_rp1_macb.hpp"
 #include "malum_platform.hpp"
+#include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::eth {
@@ -35,7 +36,7 @@ inline constexpr uint32_t kTxMaxSegs     = 24u;
 inline constexpr uint32_t kRegNcr        = 0x0000u; /* Network Control */
 inline constexpr uint32_t kRegNcfgr      = 0x0004u; /* Network Config */
 inline constexpr uint32_t kRegNsr        = 0x0008u; /* Network Status */
-inline constexpr uint32_t kRegUsrio = 0x00C0u;      /* User IO (RGMII) */
+inline constexpr uint32_t kRegUsrio      = 0x000Cu; /* User IO (RGMII) */
 inline constexpr uint32_t kRegDmacfg     = 0x0010u; /* DMA Config */
 inline constexpr uint32_t kRegTsr        = 0x0014u; /* Transmit Status */
 inline constexpr uint32_t kRegRbqp       = 0x0018u; /* RX Queue Base Lo */
@@ -79,11 +80,13 @@ inline constexpr uint32_t kNcfgrDrfcs    = (1u << 17);
 inline constexpr uint32_t kNcfgrClkDiv128 = (6u << 18); /* 200MHz / 128 = 1.56MHz MDC */
 inline constexpr uint32_t kNcfgrDbw128   = (2u << 21); /* 128-bit RP1 AXI bus width (DCFG1.DBWDEF=4) */
 inline constexpr uint32_t kNcfgrDcpf     = (1u << 23); /* Disable copy of pause frames */
+inline constexpr uint32_t kNcfgrRxcoen   = (1u << 24);
 
 /* DMACFG bits */
 inline constexpr uint32_t kDmacfgFbldo16 = 16u;
 inline constexpr uint32_t kDmacfgRxbms3  = (3u << 8);
 inline constexpr uint32_t kDmacfgTxpbms  = (1u << 10);
+inline constexpr uint32_t kDmacfgTxcoen  = (1u << 11);
 inline constexpr uint32_t kDmacfgRxbs2k  = ((kRxBufSize / 64u) << 16);
 inline constexpr uint32_t kDmacfgAddr64  = (1u << 30);
 
@@ -116,6 +119,17 @@ inline constexpr uint16_t kIffPromisc        = 0x0100u;
 inline constexpr uint16_t kIffSimplex        = 0x0800u;
 inline constexpr uint16_t kIffMulticast      = 0x8000u;
 inline constexpr uint32_t kMbufDontWait      = 1u;
+inline constexpr uint32_t kIfnetCsumIp       = 0x00000001u;
+inline constexpr uint32_t kIfnetCsumTcp      = 0x00000002u;
+inline constexpr uint32_t kIfnetCsumUdp      = 0x00000004u;
+inline constexpr uint32_t kIfnetCsumTcp6     = 0x00000020u;
+inline constexpr uint32_t kIfnetCsumUdp6     = 0x00000040u;
+inline constexpr uint32_t kIfnetVlanMtu      = 0x00020000u;
+inline constexpr uint32_t kIfnetRxCsum       = 0x20000000u;
+inline constexpr uint32_t kMbufCsumDidIp     = 0x0100u;
+inline constexpr uint32_t kMbufCsumIpGood    = 0x0200u;
+inline constexpr uint32_t kMbufCsumDidData   = 0x0400u;
+inline constexpr uint32_t kMbufCsumPseudoHdr = 0x0800u;
 
 /* Darwin ARM64 SIOC* ioctl codes */
 inline constexpr unsigned long kSiocSifFlags   = 0x80206910UL; /* _IOW('i', 16, ifreq[32]) */
@@ -316,8 +330,8 @@ void write_mac_hw(const uint8_t mac[6]) noexcept {
 }
 
 void apply_mac_link_config(uint32_t speed_mbps, bool fdx, bool promisc) noexcept {
-    uint32_t ncfgr = kNcfgrPae | kNcfgrDrfcs | kNcfgrClkDiv128 | kNcfgrDbw128 | kNcfgrDcpf | kNcfgrRbof2 |
-                     kNcfgrMti | kNcfgrBig;
+    uint32_t ncfgr = kNcfgrPae | kNcfgrDrfcs | kNcfgrClkDiv128 | kNcfgrDbw128 | kNcfgrDcpf | kNcfgrRxcoen |
+                     kNcfgrRbof2 | kNcfgrMti | kNcfgrBig;
     if (speed_mbps == 1000u) {
         ncfgr |= kNcfgrGbe;
     } else if (speed_mbps == 100u) {
@@ -573,6 +587,15 @@ uint32_t poll_rx_batch() noexcept {
         kpi_mbuf_pkthdr_setlen(m, flen - 14u);
         kpi_mbuf_pkthdr_setrcvif(m, g_drv->ifp);
         kpi_mbuf_setnextpkt(m, nullptr);
+
+        /* Hardware RX checksum verification offload (GEM_NCFGR.RXCOEN=1) */
+        const uint32_t csum_type = (ctrl >> 22) & 0x3u;
+        if (csum_type == 2u || csum_type == 3u) {
+            kpi_mbuf_set_csum_performed(
+                m, kMbufCsumDidIp | kMbufCsumIpGood | kMbufCsumDidData | kMbufCsumPseudoHdr, 0xFFFFu);
+        } else if (csum_type == 1u) {
+            kpi_mbuf_set_csum_performed(m, kMbufCsumDidIp | kMbufCsumIpGood, 0u);
+        }
 
         kpi_bpf_tap_in(g_drv->ifp, kDltEn10mb, m, eth_hdr, 14u);
 
@@ -989,8 +1012,10 @@ bool register_ethernet() noexcept {
         return false;
     }
 
-    /* Extract real Pi 5 factory MAC address programmed by EEPROM in SA1B/SA1T */
-    if ((prev_sa1b != 0u || (prev_sa1t & 0xFFFFu) != 0u) && prev_sa1b != 0xFFFFFFFFu) {
+    /* Board MAC from the firmware (OTP); else whatever the bootloader left in SA1B/SA1T. */
+    if (mbox::get_board_mac(g_drv->mac)) {
+        klog("[RAVYN-ETH] board MAC from firmware\n");
+    } else if ((prev_sa1b != 0u || (prev_sa1t & 0xFFFFu) != 0u) && prev_sa1b != 0xFFFFFFFFu) {
         g_drv->mac[0] = static_cast<uint8_t>(prev_sa1b & 0xFFu);
         g_drv->mac[1] = static_cast<uint8_t>((prev_sa1b >> 8) & 0xFFu);
         g_drv->mac[2] = static_cast<uint8_t>((prev_sa1b >> 16) & 0xFFu);
@@ -998,8 +1023,8 @@ bool register_ethernet() noexcept {
         g_drv->mac[4] = static_cast<uint8_t>(prev_sa1t & 0xFFu);
         g_drv->mac[5] = static_cast<uint8_t>((prev_sa1t >> 8) & 0xFFu);
     } else {
-        static constexpr uint8_t kFallbackMac[6] = {0x2cu, 0xcfu, 0x67u, 0x6eu, 0x16u, 0xc1u};
-        mem_copy(g_drv->mac, kFallbackMac, 6u);
+        klog("[RAVYN-ETH] no board MAC from firmware or SA1B/SA1T -> en0 not registered\n");
+        return false;
     }
 
     /* Halt GEM cleanly, keep MDIO management enabled */
@@ -1008,11 +1033,19 @@ bool register_ethernet() noexcept {
     (void)g_drv->mmio.rd32(kRegIsr);
     g_drv->mmio.wr32(kRegTsr, 0xFFFFFFFFu);
     g_drv->mmio.wr32(kRegRsr, 0xFFFFFFFFu);
-    g_drv->mmio.wr32(kRegUsrio, 3u); /* RGMII | CLKEN */
+    g_drv->mmio.wr32(kRegUsrio, 1u); /* RGMII */
     g_drv->mmio.wr32(kRegNcfgr, kNcfgrClkDiv128);
 
-    const int phy_id1 = mdio_read(kPhyAddr, 2u);
-    const int phy_id2 = mdio_read(kPhyAddr, 3u);
+    int phy_id1 = -1, phy_id2 = -1;
+    for (uint32_t ms = 0; ms < 100u; ++ms) {
+        phy_id1 = mdio_read(kPhyAddr, 2u);
+        phy_id2 = mdio_read(kPhyAddr, 3u);
+        if (phy_id1 >= 0 && (phy_id1 & 0xFFFFu) != 0xFFFFu && phy_id2 >= 0 &&
+            (phy_id2 & 0xFFFFu) != 0xFFFFu) {
+            break;
+        }
+        udelay(1000u);
+    }
     klog("[RAVYN-ETH] BCM54213PE PHY@%u ID=%04x:%04x MAC=%02x:%02x:%02x:%02x:%02x:%02x dmaHi=0x%llx\n",
          kPhyAddr, phy_id1 & 0xFFFF, phy_id2 & 0xFFFF,
          g_drv->mac[0], g_drv->mac[1], g_drv->mac[2],
@@ -1028,12 +1061,12 @@ bool register_ethernet() noexcept {
     (void)mdio_write(kPhyAddr, 4u, 0x01E1u);
     (void)mdio_write(kPhyAddr, 9u, 0x0300u);
     (void)mdio_write(kPhyAddr, 0u, 0x1200u);
-    const bool phy_linked = platform::wait_us_until(5000000u, 10000u, []() noexcept {
+    const bool phy_linked = platform::wait_us_until(1000000u, 10000u, []() noexcept {
         const int bmsr = mdio_read(kPhyAddr, 1u);
         return bmsr >= 0 && (bmsr & 0xFFFF) != 0xFFFF && (bmsr & 0x0024u) == 0x0024u;
     });
     if (!phy_linked) {
-        klog("[RAVYN-ETH] PHY auto-negotiation timed out\n");
+        klog("[RAVYN-ETH] PHY no link after auto-negotiation wait; continuing\n");
     }
 
     /* Allocate 64-bit DMA rings & pre-arm 256 zero-copy RX mbufs */
@@ -1044,7 +1077,7 @@ bool register_ethernet() noexcept {
 
     /* Program RP1 line-rate AXI pipelining (rp1.dtsi: ar2r=8, aw2w=8, aw2b_fill=1) & DMACFG BEFORE ring bases! */
     g_drv->mmio.wr32(kRegAmp, 0x00010808u);
-    uint32_t dmacfg = kDmacfgFbldo16 | kDmacfgRxbms3 | kDmacfgTxpbms | kDmacfgRxbs2k;
+    uint32_t dmacfg = kDmacfgFbldo16 | kDmacfgRxbms3 | kDmacfgTxpbms | kDmacfgTxcoen | kDmacfgRxbs2k;
     if ((dcfg6 & (1u << 23)) != 0u) dmacfg |= kDmacfgAddr64;
     g_drv->mmio.wr32(kRegDmacfg, dmacfg);
 
@@ -1075,7 +1108,7 @@ bool register_ethernet() noexcept {
     g_drv->mmio.wr32(kRegHrb, 0xFFFFFFFFu);
     g_drv->mmio.wr32(kRegHrt, 0xFFFFFFFFu);
 
-    /* Query live PHY link speed/duplex & configure GEM_NCFGR. */
+    /* Query negotiated PHY link speed/duplex & configure GEM_NCFGR. */
     g_drv->mtu = 1500u;
     g_drv->speed_mbps = 1000u;
     g_drv->full_duplex = true;
@@ -1119,7 +1152,9 @@ bool register_ethernet() noexcept {
     kpi_ifnet_set_flags(g_drv->ifp,
                         kIffBroadcast | kIffSimplex | kIffMulticast | kIffRunning,
                         0xFFFFu);
-    kpi_ifnet_set_offload(g_drv->ifp, 0u);
+    kpi_ifnet_set_offload(g_drv->ifp,
+                          kIfnetCsumIp | kIfnetCsumTcp | kIfnetCsumUdp |
+                          kIfnetCsumTcp6 | kIfnetCsumUdp6 | kIfnetVlanMtu | kIfnetRxCsum);
 
     sockaddr_dl sdl{};
     sdl.sdl_len = sizeof(sockaddr_dl);
@@ -1158,9 +1193,8 @@ void get_mac_address(uint8_t out_mac[6]) noexcept {
     if (!out_mac) return;
     if (g_drv && g_drv->online) {
         mem_copy(out_mac, g_drv->mac, 6u);
-    } else {
-        static constexpr uint8_t kFallback[6] = {0x2cu, 0xcfu, 0x67u, 0x6eu, 0x16u, 0xc1u};
-        mem_copy(out_mac, kFallback, 6u);
+    } else if (!mbox::get_board_mac(out_mac)) {
+        mem_zero(out_mac, 6u);
     }
 }
 

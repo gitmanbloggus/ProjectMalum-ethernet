@@ -1,0 +1,1057 @@
+Subject: [PATCH] v3d: speed up compilation and cut RA memory on large shaders
+
+Avoid O(blocks * num_temps) and O(num_temps^2) bottlenecks in V3D's
+backend and register allocator when compiling large shaders (such as
+CoreAnimation's fixed_frag_lph_cpf / Xghfc uber-shader with ~55k VIR
+temps and ~3.7k basic blocks):
+
+- vir_opt_copy_propagate: track active MOVs per block instead of zeroing
+  the entire movs[num_temps] array every block and scanning all temps in
+  apply_kills() on every instruction.
+- vir_live_variables: generation-stamp partial_update per block, compact
+  cross-block liveness bitsets to only temps with upward-exposed uses,
+  walk blocks in forward order for defin/defout dataflow, and scan live
+  bits word-by-word with u_bit_scan() in vir_compute_start_end().
+- vir_register_allocate: replace O(N^2) interference graph construction
+  with an O(N log N + E) interval sweep, use sorted intervals with a
+  prefix max-end bound in v3d_update_spill_graph(), batch implicit
+  r4/rf0/thrsw interference checks via binary search over sorted IP
+  lists, and fast-reject strategies where TMU spilling is disallowed
+  when the peak non-TMU-spillable clique exceeds the register budget.
+- util/register_allocate: cap large interference-graph growth to +4096
+  nodes instead of doubling (avoiding a 4x adjacency-matrix spike on
+  first spill) and use uint64_t for adjacency bit indices.
+- v3d_program: skip the second v3d_optimize_nir() pass in
+  v3d_uncompiled_shader_create() when nir_lower_var_copies and
+  nir_lower_compute_system_values made no progress.
+
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -895,6 +895,11 @@
+ 
+         /* Live ranges of temps. */
+         int *temp_start, *temp_end;
++        /* Compact mapping of temps with upward-exposed uses for block liveness
++         * bitsets (live_vars_map[bit] -> temp index).
++         */
++        uint32_t *live_vars_map;
++        uint32_t num_live_vars;
+         bool live_intervals_valid;
+ 
+         uint32_t *uniform_data;
+diff --git a/src/broadcom/compiler/vir_live_variables.c b/src/broadcom/compiler/vir_live_variables.c
+--- a/src/broadcom/compiler/vir_live_variables.c
++++ b/src/broadcom/compiler/vir_live_variables.c
+@@ -30,6 +30,8 @@
+ 
+ /* Keeps track of conditional / partial writes in a block */
+ struct partial_update_state {
++        /* Generation stamp matching the current block */
++        uint32_t block_gen;
+         /* Instruction doing a conditional or partial write */
+         struct qinst *inst;
+         /* Instruction that set the flags for the conditional write */
+@@ -41,6 +43,59 @@
+         bool has_pack_h;
+ };
+ 
++struct live_var_entry {
++        struct qblock *block;
++        uint32_t var;
++};
++
++struct live_var_list {
++        struct live_var_entry *data;
++        uint32_t count;
++        uint32_t cap;
++};
++
++static inline void
++live_var_list_push(void *mem_ctx, struct live_var_list *list,
++                   struct qblock *block, uint32_t var)
++{
++        if (list->count == list->cap) {
++                list->cap = list->cap ? list->cap * 2 : 256;
++                list->data = reralloc(mem_ctx, list->data,
++                                      struct live_var_entry, list->cap);
++        }
++        list->data[list->count++] = (struct live_var_entry) {
++                .block = block,
++                .var = var,
++        };
++}
++
++struct def_use_state {
++        void *mem_ctx;
++        uint32_t gen;
++        uint32_t *def_gen;
++        uint32_t *defout_gen;
++        uint32_t *use_gen;
++        bool *has_any_use;
++        struct partial_update_state *partial_update;
++        struct live_var_list def_list;
++        struct live_var_list defout_list;
++        struct live_var_list use_list;
++};
++
++static inline struct partial_update_state *
++get_partial_state(struct def_use_state *st, uint32_t var)
++{
++        struct partial_update_state *p = &st->partial_update[var];
++        if (p->block_gen != st->gen) {
++                p->block_gen = st->gen;
++                p->inst = NULL;
++                p->flags_inst = NULL;
++                p->has_pack_l = false;
++                p->has_pack_h = false;
++        }
++        return p;
++}
++
+ /* Per-temp flags indicating which register halves are read across the
+  * entire program. Used to determine when a partial pack write is
+  * effectively a full definition (the unwritten half is never read).
+@@ -101,7 +156,7 @@
+ 
+ static void
+ vir_setup_use(struct v3d_compile *c, struct qblock *block, int ip,
+-              struct partial_update_state *partial_update_ht, struct qinst *inst,
++              struct def_use_state *st, struct qinst *inst,
+               struct qreg src, struct qinst *flags_inst)
+ {
+         int var = vir_reg_to_var(src);
+@@ -111,19 +166,14 @@
+         c->temp_start[var] = MIN2(c->temp_start[var], ip);
+         c->temp_end[var] = MAX2(c->temp_end[var], ip);
+ 
+-        /* The use[] bitset marks when the block makes
+-         * use of a variable without having completely
+-         * defined that variable within the block.
++        /* Record upward-exposed uses without allocating full-width block
++         * bitsets yet; only temps with at least one upward-exposed use can
++         * ever be live across block boundaries.
+          */
+-        if (!BITSET_TEST(block->def, var)) {
+-                /* If this use of var is conditional and the condition
+-                 * and flags match those of a previous instruction
+-                 * in the same block partially defining var then we
+-                 * consider var completely defined within the block.
+-                 */
+-                if (BITSET_TEST(block->defout, var)) {
++        if (st->def_gen[var] != st->gen) {
++                if (st->defout_gen[var] == st->gen) {
+                         struct partial_update_state *state =
+-                                &partial_update_ht[var];
++                                get_partial_state(st, var);
+                         if (state->inst) {
+                                 if (vir_get_cond(inst) == vir_get_cond(state->inst) &&
+                                     flags_inst == state->flags_inst) {
+@@ -132,17 +182,18 @@
+                         }
+                 }
+ 
+-                BITSET_SET(block->use, var);
++                if (st->use_gen[var] != st->gen) {
++                        st->use_gen[var] = st->gen;
++                        st->has_any_use[var] = true;
++                        live_var_list_push(st->mem_ctx, &st->use_list, block, var);
++                }
+         }
+ }
+ 
+-/* The def[] bitset marks when an initialization in a
+- * block completely screens off previous updates of
+- * that variable.
+- */
++/* Track definitions that screen off previous updates of that variable. */
+ static void
+ vir_setup_def(struct v3d_compile *c, struct qblock *block, int ip,
+-              struct partial_update_state *partial_update,
++              struct def_use_state *st,
+               const uint8_t *temp_read_flags, struct qinst *inst,
+               struct qinst *flags_inst)
+ {
+@@ -156,47 +207,26 @@
+         c->temp_start[var] = MIN2(c->temp_start[var], ip);
+         c->temp_end[var] = MAX2(c->temp_end[var], ip);
+ 
+-        /* Mark the block as having a (partial) def of the var. */
+-        BITSET_SET(block->defout, var);
++        if (st->defout_gen[var] != st->gen) {
++                st->defout_gen[var] = st->gen;
++                live_var_list_push(st->mem_ctx, &st->defout_list, block, var);
++        }
+ 
+-        /* If we've already tracked this as a def that screens off previous
+-         * uses, or already used it within the block, there's nothing to do.
+-         */
+-        if (BITSET_TEST(block->use, var) || BITSET_TEST(block->def, var))
++        if (st->use_gen[var] == st->gen || st->def_gen[var] == st->gen)
+                 return;
+ 
+         bool is_unconditional = (inst->qpu.flags.ac == V3D_QPU_COND_NONE &&
+                                  inst->qpu.flags.mc == V3D_QPU_COND_NONE);
+ 
+-        /* Easy, common case: unconditional full register update. */
+         if (is_unconditional &&
+             inst->qpu.alu.add.output_pack == V3D_QPU_PACK_NONE &&
+             inst->qpu.alu.mul.output_pack == V3D_QPU_PACK_NONE) {
+-                BITSET_SET(block->def, var);
++                st->def_gen[var] = st->gen;
++                live_var_list_push(st->mem_ctx, &st->def_list, block, var);
+                 return;
+         }
+ 
+-        /* Track partial updates from output packs and conditional writes.
+-         *
+-         * The dst's live range for partial writes gets extended up the
+-         * control flow to the top of the program until we find a full
+-         * write, making register allocation more difficult. We track
+-         * these to figure out if a combination actually writes the entire
+-         * register so we can stop that process early and reduce liveness.
+-         *
+-         * For unconditional pack writes (D.l / D.h), the hardware only
+-         * writes the targeted half and leaves the other half untouched.
+-         * We can treat these as full definitions when:
+-         *
+-         *  (a) Both halves have been unconditionally written in this block
+-         *      (PACK_L + PACK_H = full register), or
+-         *
+-         *  (b) Only one half is ever read by any consumer across the entire
+-         *      program, and the matching pack writes that half. In this
+-         *      case the unwritten half is never read, so the pack write
+-         *      is an effective full definition for liveness purposes.
+-         */
+-        struct partial_update_state *state = &partial_update[var];
++        struct partial_update_state *state = get_partial_state(st, var);
+ 
+         if (is_unconditional) {
+                 enum v3d_qpu_output_pack pack = vir_get_pack(inst);
+@@ -206,34 +236,28 @@
+                 if (pack == V3D_QPU_PACK_H)
+                         state->has_pack_h = true;
+ 
+-                /* Case (a): both halves written in this block. */
+                 if (state->has_pack_l && state->has_pack_h) {
+-                        BITSET_SET(block->def, var);
++                        st->def_gen[var] = st->gen;
++                        live_var_list_push(st->mem_ctx, &st->def_list, block, var);
+                         return;
+                 }
+ 
+-                /* Case (b): the written half covers all reads.
+-                 * A full-32-bit read sets both LO and HI in temp_read_flags,
+-                 * so checking the single bit captures both "explicit HI
+-                 * unpack" and "full read implies HI needed".
+-                 */
+                 uint8_t rflags = temp_read_flags[var];
+                 bool needs_hi = rflags & TEMP_READ_HI;
+                 bool needs_lo = rflags & TEMP_READ_LO;
+ 
+                 if (pack == V3D_QPU_PACK_L && !needs_hi) {
+-                        BITSET_SET(block->def, var);
++                        st->def_gen[var] = st->gen;
++                        live_var_list_push(st->mem_ctx, &st->def_list, block, var);
+                         return;
+                 }
+                 if (pack == V3D_QPU_PACK_H && !needs_lo) {
+-                        BITSET_SET(block->def, var);
++                        st->def_gen[var] = st->gen;
++                        live_var_list_push(st->mem_ctx, &st->def_list, block, var);
+                         return;
+                 }
+         }
+ 
+-        /* Track conditional writes for the existing condition-matching
+-         * logic in vir_setup_use.
+-         */
+         if (inst->qpu.flags.ac != V3D_QPU_COND_NONE ||
+             inst->qpu.flags.mc != V3D_QPU_COND_NONE) {
+                 state->inst = inst;
+@@ -241,42 +265,37 @@
+         }
+ }
+ 
+-/* Sets up the def/use arrays for when variables are used-before-defined or
+- * defined-before-used in the block.
+- *
+- * Also initializes the temp_start/temp_end to cover just the instruction IPs
+- * where the variable is used, which will be extended later in
+- * vir_compute_start_end().
+- */
+-static void
++static int
+ vir_setup_def_use(struct v3d_compile *c)
+ {
+-        struct partial_update_state *partial_update =
+-                rzalloc_array(c, struct partial_update_state, c->num_temps);
++        void *tmp_ctx = ralloc_context(NULL);
++        struct def_use_state st = {
++                .mem_ctx = tmp_ctx,
++                .gen = 0,
++                .def_gen = rzalloc_array(tmp_ctx, uint32_t, c->num_temps),
++                .defout_gen = rzalloc_array(tmp_ctx, uint32_t, c->num_temps),
++                .use_gen = rzalloc_array(tmp_ctx, uint32_t, c->num_temps),
++                .has_any_use = rzalloc_array(tmp_ctx, bool, c->num_temps),
++                .partial_update = rzalloc_array(tmp_ctx, struct partial_update_state, c->num_temps),
++        };
+ 
+-        /* Pre-compute which halves of each temp are actually read, so we
+-         * can treat single-half pack writes as full definitions when the
+-         * unwritten half is never read.
+-         */
+         uint8_t *temp_read_flags = vir_compute_temp_read_flags(c);
+ 
+         int ip = 0;
+ 
+         vir_for_each_block(block, c) {
+                 block->start_ip = ip;
+-
+-                memset(partial_update, 0,
+-                       sizeof(struct partial_update_state) * c->num_temps);
++                st.gen++;
+ 
+                 struct qinst *flags_inst = NULL;
+ 
+                 vir_for_each_inst(inst, block) {
+                         for (int i = 0; i < vir_get_nsrc(inst); i++) {
+-                                vir_setup_use(c, block, ip, partial_update,
++                                vir_setup_use(c, block, ip, &st,
+                                               inst, inst->src[i], flags_inst);
+                         }
+ 
+-                        vir_setup_def(c, block, ip, partial_update,
++                        vir_setup_def(c, block, ip, &st,
+                                       temp_read_flags, inst, flags_inst);
+ 
+                         if (inst->qpu.flags.apf != V3D_QPU_PF_NONE ||
+@@ -289,16 +308,6 @@
+                                 flags_inst = NULL;
+                         }
+ 
+-                        /* Payload registers: for fragment shaders, W,
+-                         * centroid W, and Z will be initialized in r0/1/2
+-                         * until v42, or r1/r2/r3 since v71.
+-                         *
+-                         * For compute shaders, payload is in r0/r2 up to v42,
+-                         * r2/r3 since v71.
+-                         *
+-                         * Register allocation will force their nodes to those
+-                         * registers.
+-                         */
+                         if (inst->src[0].file == QFILE_REG) {
+                                 uint32_t min_payload_r = c->devinfo->ver >= 71 ? 1 : 0;
+                                 uint32_t max_payload_r = c->devinfo->ver >= 71 ? 3 : 2;
+@@ -313,8 +322,61 @@
+                 block->end_ip = ip;
+         }
+ 
++        int32_t *var_to_live = ralloc_array(tmp_ctx, int32_t, c->num_temps);
++        uint32_t num_live = 0;
++        for (uint32_t i = 0; i < c->num_temps; i++) {
++                if (st.has_any_use[i])
++                        var_to_live[i] = num_live++;
++                else
++                        var_to_live[i] = -1;
++        }
++
++        c->num_live_vars = num_live;
++        c->live_vars_map = num_live ? ralloc_array(c, uint32_t, num_live) : NULL;
++        for (uint32_t i = 0; i < c->num_temps; i++) {
++                if (var_to_live[i] >= 0)
++                        c->live_vars_map[var_to_live[i]] = i;
++        }
++
++        int bitset_words = BITSET_WORDS(num_live);
++        if (bitset_words > 0) {
++                vir_for_each_block(block, c) {
++                        block->def = rzalloc_array(c, BITSET_WORD, bitset_words);
++                        block->defin = rzalloc_array(c, BITSET_WORD, bitset_words);
++                        block->defout = rzalloc_array(c, BITSET_WORD, bitset_words);
++                        block->use = rzalloc_array(c, BITSET_WORD, bitset_words);
++                        block->live_in = rzalloc_array(c, BITSET_WORD, bitset_words);
++                        block->live_out = rzalloc_array(c, BITSET_WORD, bitset_words);
++                }
++                for (uint32_t i = 0; i < st.use_list.count; i++) {
++                        int32_t lv_idx = var_to_live[st.use_list.data[i].var];
++                        if (lv_idx >= 0)
++                                BITSET_SET(st.use_list.data[i].block->use, lv_idx);
++                }
++                for (uint32_t i = 0; i < st.def_list.count; i++) {
++                        int32_t lv_idx = var_to_live[st.def_list.data[i].var];
++                        if (lv_idx >= 0)
++                                BITSET_SET(st.def_list.data[i].block->def, lv_idx);
++                }
++                for (uint32_t i = 0; i < st.defout_list.count; i++) {
++                        int32_t lv_idx = var_to_live[st.defout_list.data[i].var];
++                        if (lv_idx >= 0)
++                                BITSET_SET(st.defout_list.data[i].block->defout, lv_idx);
++                }
++        } else {
++                vir_for_each_block(block, c) {
++                        block->def = NULL;
++                        block->defin = NULL;
++                        block->defout = NULL;
++                        block->use = NULL;
++                        block->live_in = NULL;
++                        block->live_out = NULL;
++                }
++        }
++
+         ralloc_free(temp_read_flags);
+-        ralloc_free(partial_update);
++        ralloc_free(tmp_ctx);
++        return bitset_words;
+ }
+ 
+ static bool
+@@ -358,7 +420,7 @@
+ {
+         bool cont = false;
+ 
+-        vir_for_each_block_rev(block, c) {
++        vir_for_each_block(block, c) {
+                 /* Propagate defin/defout down the successors to produce the
+                  * union of blocks with a reachable (partial) definition of
+                  * the var.
+@@ -387,29 +449,34 @@
+ static void
+ vir_compute_start_end(struct v3d_compile *c, int num_vars)
+ {
++        if (!c->num_live_vars)
++                return;
++
++        int bitset_words = BITSET_WORDS(c->num_live_vars);
++        const uint32_t *map = c->live_vars_map;
++
+         vir_for_each_block(block, c) {
+-                for (int i = 0; i < num_vars; i++) {
+-                        /* We should've computed valid ranges for any temps used by
+-                         * the program by the time we get here. If a temp doesn't
+-                         *  have a valid range it means  it is not used at all.
+-                         */
+-                        if (c->temp_end[i] == -1)
+-                                continue;
+-
+-                        if (BITSET_TEST(block->live_in, i) &&
+-                            BITSET_TEST(block->defin, i)) {
+-                                c->temp_start[i] = MIN2(c->temp_start[i],
+-                                                        block->start_ip);
+-                                c->temp_end[i] = MAX2(c->temp_end[i],
+-                                                      block->start_ip);
+-                        }
+-
+-                        if (BITSET_TEST(block->live_out, i) &&
+-                            BITSET_TEST(block->defout, i)) {
+-                                c->temp_start[i] = MIN2(c->temp_start[i],
+-                                                        block->end_ip);
+-                                c->temp_end[i] = MAX2(c->temp_end[i],
+-                                                      block->end_ip);
++                int start_ip = block->start_ip;
++                int end_ip = block->end_ip;
++                for (int w = 0; w < bitset_words; w++) {
++                        BITSET_WORD in_m = block->live_in[w] & block->defin[w];
++                        while (in_m) {
++                                int bit = u_bit_scan(&in_m);
++                                uint32_t t = map[w * BITSET_WORDBITS + bit];
++                                if ((int)t >= num_vars || c->temp_end[t] == -1)
++                                        continue;
++                                c->temp_start[t] = MIN2(c->temp_start[t], start_ip);
++                                c->temp_end[t] = MAX2(c->temp_end[t], start_ip);
++                        }
++
++                        BITSET_WORD out_m = block->live_out[w] & block->defout[w];
++                        while (out_m) {
++                                int bit = u_bit_scan(&out_m);
++                                uint32_t t = map[w * BITSET_WORDBITS + bit];
++                                if ((int)t >= num_vars || c->temp_end[t] == -1)
++                                        continue;
++                                c->temp_start[t] = MIN2(c->temp_start[t], end_ip);
++                                c->temp_end[t] = MAX2(c->temp_end[t], end_ip);
+                         }
+                 }
+         }
+@@ -551,14 +618,12 @@
+ void
+ vir_calculate_live_intervals(struct v3d_compile *c)
+ {
+-        int bitset_words = BITSET_WORDS(c->num_temps);
+-
+-        /* We may be called more than once if we've rearranged the program to
+-         * try to get register allocation to succeed.
+-         */
+         if (c->temp_start) {
+                 ralloc_free(c->temp_start);
+                 ralloc_free(c->temp_end);
++                ralloc_free(c->live_vars_map);
++                c->live_vars_map = NULL;
++                c->num_live_vars = 0;
+ 
+                 vir_for_each_block(block, c) {
+                         ralloc_free(block->def);
+@@ -578,24 +643,17 @@
+                 c->temp_end[i] = -1;
+         }
+ 
+-        vir_for_each_block(block, c) {
+-                block->def = rzalloc_array(c, BITSET_WORD, bitset_words);
+-                block->defin = rzalloc_array(c, BITSET_WORD, bitset_words);
+-                block->defout = rzalloc_array(c, BITSET_WORD, bitset_words);
+-                block->use = rzalloc_array(c, BITSET_WORD, bitset_words);
+-                block->live_in = rzalloc_array(c, BITSET_WORD, bitset_words);
+-                block->live_out = rzalloc_array(c, BITSET_WORD, bitset_words);
+-        }
+-
+-        vir_setup_def_use(c);
++        int bitset_words = vir_setup_def_use(c);
+ 
+-        while (vir_live_variables_dataflow(c, bitset_words))
+-                ;
++        if (bitset_words > 0) {
++                while (vir_live_variables_dataflow(c, bitset_words))
++                        ;
+ 
+-        while (vir_live_variables_defin_defout_dataflow(c, bitset_words))
+-                ;
++                while (vir_live_variables_defin_defout_dataflow(c, bitset_words))
++                        ;
+ 
+-        vir_compute_start_end(c, c->num_temps);
++                vir_compute_start_end(c, c->num_temps);
++        }
+ 
+         c->live_intervals_valid = true;
+ }
+diff --git a/src/broadcom/compiler/vir_opt_copy_propagate.c b/src/broadcom/compiler/vir_opt_copy_propagate.c
+--- a/src/broadcom/compiler/vir_opt_copy_propagate.c
++++ b/src/broadcom/compiler/vir_opt_copy_propagate.c
+@@ -233,19 +233,28 @@
+ }
+ 
+ static void
+-apply_kills(struct v3d_compile *c, struct qinst **movs, struct qinst *inst)
++apply_kills(struct qinst **movs, uint32_t *active_movs,
++            uint32_t *num_active, struct qinst *inst)
+ {
+         if (inst->dst.file != QFILE_TEMP)
+                 return;
+ 
+-        for (int i = 0; i < c->num_temps; i++) {
+-                if (movs[i] &&
+-                    (movs[i]->dst.index == inst->dst.index ||
+-                     (movs[i]->src[0].file == QFILE_TEMP &&
+-                      movs[i]->src[0].index == inst->dst.index))) {
+-                        movs[i] = NULL;
++        uint32_t dst_index = inst->dst.index;
++        uint32_t n = *num_active;
++        uint32_t i = 0;
++        while (i < n) {
++                uint32_t idx = active_movs[i];
++                struct qinst *m = movs[idx];
++                if (m->dst.index == dst_index ||
++                    (m->src[0].file == QFILE_TEMP &&
++                     m->src[0].index == dst_index)) {
++                        movs[idx] = NULL;
++                        active_movs[i] = active_movs[--n];
++                } else {
++                        i++;
+                 }
+         }
++        *num_active = n;
+ }
+ 
+ bool
+@@ -253,29 +262,42 @@
+ {
+         bool progress = false;
+         struct qinst **movs;
++        uint32_t *active_movs;
++        uint32_t num_active = 0;
+ 
+-        movs = ralloc_array(c, struct qinst *, c->num_temps);
+-        if (!movs)
++        movs = rzalloc_array(c, struct qinst *, c->num_temps);
++        active_movs = ralloc_array(c, uint32_t, c->num_temps);
++        if (!movs || !active_movs) {
++                ralloc_free(movs);
++                ralloc_free(active_movs);
+                 return false;
++        }
+ 
+         vir_for_each_block(block, c) {
+                 /* The MOVs array tracks only available movs within the
+-                 * block.
++                 * block. Clear only the entries written in the prior block.
+                  */
+-                memset(movs, 0, sizeof(struct qinst *) * c->num_temps);
++                for (uint32_t i = 0; i < num_active; i++)
++                        movs[active_movs[i]] = NULL;
++                num_active = 0;
+ 
+                 c->cur_block = block;
+                 vir_for_each_inst(inst, block) {
+ 
+                         progress = try_copy_prop(c, inst, movs) || progress;
+ 
+-                        apply_kills(c, movs, inst);
++                        apply_kills(movs, active_movs, &num_active, inst);
+ 
+-                        if (is_copy_mov(c->devinfo, inst))
+-                                movs[inst->dst.index] = inst;
++                        if (is_copy_mov(c->devinfo, inst)) {
++                                uint32_t dst = inst->dst.index;
++                                if (!movs[dst])
++                                        active_movs[num_active++] = dst;
++                                movs[dst] = inst;
++                        }
+                 }
+         }
+ 
++        ralloc_free(active_movs);
+         ralloc_free(movs);
+ 
+         return progress;
+diff --git a/src/broadcom/compiler/vir_register_allocate.c b/src/broadcom/compiler/vir_register_allocate.c
+--- a/src/broadcom/compiler/vir_register_allocate.c
++++ b/src/broadcom/compiler/vir_register_allocate.c
+@@ -688,6 +688,56 @@
+         return !(t0_start >= t1_end || t1_start >= t0_end);
+ }
+ 
++struct temp_interval {
++        int32_t start;
++        int32_t end;
++        uint32_t temp;
++        uint32_t node;
++};
++
++static int
++cmp_temp_interval(const void *pa, const void *pb)
++{
++        const struct temp_interval *a = pa;
++        const struct temp_interval *b = pb;
++        if (a->start != b->start)
++                return a->start < b->start ? -1 : 1;
++        return a->temp < b->temp ? -1 : (a->temp > b->temp ? 1 : 0);
++}
++
++struct ip_list {
++        int32_t *data;
++        uint32_t count;
++        uint32_t cap;
++};
++
++static inline void
++ip_list_push(struct ip_list *list, int32_t ip)
++{
++        if (list->count == list->cap) {
++                list->cap = list->cap ? list->cap * 2 : 64;
++                list->data = realloc(list->data, list->cap * sizeof(int32_t));
++        }
++        list->data[list->count++] = ip;
++}
++
++static inline bool
++ip_list_has_strictly_between(const struct ip_list *list,
++                             int32_t start, int32_t end)
++{
++        if (!list->count || start + 1 >= end)
++                return false;
++        uint32_t lo = 0, hi = list->count;
++        while (lo < hi) {
++                uint32_t mid = lo + (hi - lo) / 2;
++                if (list->data[mid] <= start)
++                        lo = mid + 1;
++                else
++                        hi = mid;
++        }
++        return lo < list->count && list->data[lo] < end;
++}
++
+ /* Spill graph update:
+  *
+  * - Spill rewriting preserves the CFG and the relative order of unspilled
+@@ -729,33 +779,76 @@
+                 update_spill_base_edges = sb_temp < first_new_temp;
+         }
+ 
+-        /* Add interferences for the new spilled temps and update interferences
+-         * for c->spill_base (since we may have modified its liveness). Also,
+-         * update node priorities based one new liveness data.
++        /* Sort the newly added spilled temps by start IP with a prefix max-end
++         * envelope so each existing temp only visits potentially overlapping
++         * new temps instead of scanning all new temps.
+          */
++        uint32_t max_new = c->num_temps - first_new_temp;
++        struct temp_interval *new_ivs =
++                max_new ? malloc(max_new * sizeof(*new_ivs)) : NULL;
++        int32_t *prefix_max_end =
++                max_new ? malloc(max_new * sizeof(*prefix_max_end)) : NULL;
++        uint32_t num_new = 0;
++        for (uint32_t j = first_new_temp; j < c->num_temps; j++) {
++                if (c->temp_end[j] == -1 || c->temp_start[j] > c->temp_end[j])
++                        continue;
++                new_ivs[num_new++] = (struct temp_interval) {
++                        .start = c->temp_start[j],
++                        .end = c->temp_end[j],
++                        .temp = j,
++                        .node = temp_to_node(c, j),
++                };
++        }
++        if (num_new > 1)
++                qsort(new_ivs, num_new, sizeof(*new_ivs), cmp_temp_interval);
++        int32_t run_max = -1;
++        for (uint32_t k = 0; k < num_new; k++) {
++                if (new_ivs[k].end > run_max)
++                        run_max = new_ivs[k].end;
++                prefix_max_end[k] = run_max;
++        }
++
++        int32_t sb_start = update_spill_base_edges ? c->temp_start[sb_temp] : 0;
++        int32_t sb_end = update_spill_base_edges ? c->temp_end[sb_temp] : -1;
++
+         for (uint32_t i = 0; i < c->num_temps; i++) {
+-                if (c->temp_end[i] == -1)
++                int32_t e_i = c->temp_end[i];
++                if (e_i == -1)
+                         continue;
++                int32_t s_i = c->temp_start[i];
+ 
+                 uint32_t node_i = temp_to_node(c, i);
+-                c->nodes.info[node_i].priority =
+-                        c->temp_end[i] - c->temp_start[i];
++                c->nodes.info[node_i].priority = e_i - s_i;
+ 
+-                for (uint32_t j = MAX2(i + 1, first_new_temp);
+-                     j < c->num_temps; j++) {
+-                        if (interferes(c->temp_start[i], c->temp_end[i],
+-                                       c->temp_start[j], c->temp_end[j])) {
+-                                uint32_t node_j = temp_to_node(c, j);
+-                                ra_add_node_interference(c->g, node_i, node_j);
++                if (num_new && s_i <= e_i) {
++                        uint32_t lo = 0, hi = num_new;
++                        while (lo < hi) {
++                                uint32_t mid = lo + (hi - lo) / 2;
++                                if (new_ivs[mid].start < e_i)
++                                        lo = mid + 1;
++                                else
++                                        hi = mid;
++                        }
++                        for (int32_t k = (int32_t)lo - 1; k >= 0; k--) {
++                                if (prefix_max_end[k] <= s_i)
++                                        break;
++                                if (new_ivs[k].temp > i &&
++                                    interferes(s_i, e_i,
++                                               new_ivs[k].start, new_ivs[k].end)) {
++                                        ra_add_node_interference(c->g, node_i,
++                                                                 new_ivs[k].node);
++                                }
+                         }
+                 }
+ 
+                 if (update_spill_base_edges && i != sb_temp &&
+-                    interferes(c->temp_start[i], c->temp_end[i],
+-                               c->temp_start[sb_temp], c->temp_end[sb_temp])) {
++                    interferes(s_i, e_i, sb_start, sb_end)) {
+                         ra_add_node_interference(c->g, node_i, sb_node);
+                 }
+         }
++
++        free(prefix_max_end);
++        free(new_ivs);
+ }
+ 
+ static void
+@@ -1296,6 +1389,9 @@
+ update_graph_and_reg_classes_for_inst(struct v3d_compile *c,
+                                       int *acc_nodes,
+                                       int *implicit_rf_nodes,
++                                      struct ip_list *r4_ips,
++                                      struct ip_list *rf0_ips,
++                                      struct ip_list *thrsw_ips,
+                                       int last_ldvary_ip,
+                                       bool has_payload,
+                                       struct qinst *inst)
+@@ -1303,32 +1399,14 @@
+         int32_t ip = inst->ip;
+         assert(ip >= 0);
+ 
+-        /* If the instruction writes r4 (and optionally moves its
+-         * result to a temp), nothing else can be stored in r4 across
+-         * it.
++        /* Record IPs that implicitly clobber r4 / rf0; applied in bulk via
++         * binary search after the instruction walk.
+          */
+-        if (vir_writes_r4_implicitly(c->devinfo, inst)) {
+-                for (int i = 0; i < c->num_temps; i++) {
+-                        if (c->temp_start[i] < ip && c->temp_end[i] > ip) {
+-                                ra_add_node_interference(c->g,
+-                                                         temp_to_node(c, i),
+-                                                         acc_nodes[4]);
+-                        }
+-                }
+-        }
++        if (vir_writes_r4_implicitly(c->devinfo, inst))
++                ip_list_push(r4_ips, ip);
+ 
+-        /* If any instruction writes to a physical register implicitly
+-         * nothing else can write the same register across it.
+-         */
+-        if (v3d_qpu_writes_rf0_implicitly(c->devinfo, &inst->qpu)) {
+-                for (int i = 0; i < c->num_temps; i++) {
+-                        if (c->temp_start[i] < ip && c->temp_end[i] > ip) {
+-                                ra_add_node_interference(c->g,
+-                                                         temp_to_node(c, i),
+-                                                         implicit_rf_nodes[0]);
+-                        }
+-                }
+-        }
++        if (v3d_qpu_writes_rf0_implicitly(c->devinfo, &inst->qpu))
++                ip_list_push(rf0_ips, ip);
+ 
+         if (inst->qpu.type == V3D_QPU_INSTR_TYPE_ALU) {
+                 switch (inst->qpu.alu.add.op) {
+@@ -1491,14 +1569,8 @@
+         }
+ 
+         /* All accumulators are invalidated across a thread switch. */
+-        if (inst->qpu.sig.thrsw && c->devinfo->has_accumulators) {
+-                for (int i = 0; i < c->num_temps; i++) {
+-                        if (c->temp_start[i] < ip && c->temp_end[i] > ip) {
+-                                set_temp_class_bits(c, i,
+-                                                    CLASS_BITS_PHYS);
+-                        }
+-                }
+-        }
++        if (inst->qpu.sig.thrsw && c->devinfo->has_accumulators)
++                ip_list_push(thrsw_ips, ip);
+ }
+ 
+ static void
+@@ -1590,6 +1662,53 @@
+         if (c->thread_index >= 1)
+                 c->thread_index--;
+ 
++        /* If TMU spilling is disallowed (e.g. 4-thread strategies), only
++         * uniform/reconstructible temps can be spilled. Any temp that must
++         * keep a register forms a clique with all other such temps live at the
++         * same IP; if the peak non-TMU-spillable clique exceeds the thread's
++         * total register budget, graph coloring is guaranteed to fail.
++         */
++        if (!tmu_spilling_allowed(c) && c->num_temps > 0) {
++                uint32_t budget = (PHYS_COUNT >> c->thread_index) +
++                                  (c->devinfo->has_accumulators ? ACC_COUNT : 0);
++                int32_t max_ip = 0;
++                vir_for_each_block(block, c) {
++                        if (block->end_ip > max_ip)
++                                max_ip = block->end_ip;
++                }
++                if (max_ip > 0) {
++                        int32_t *delta = calloc((size_t)max_ip + 2, sizeof(int32_t));
++                        if (delta) {
++                                for (uint32_t i = 0; i < c->num_temps; i++) {
++                                        int32_t s = c->temp_start[i];
++                                        int32_t e = c->temp_end[i];
++                                        if (s < 0 || e <= s || s > max_ip)
++                                                continue;
++                                        if (BITSET_TEST(c->spillable, i) &&
++                                            get_spill_type_for_temp(c, i) != SPILL_TYPE_TMU)
++                                                continue;
++                                        if (e > max_ip + 1)
++                                                e = max_ip + 1;
++                                        delta[s]++;
++                                        delta[e]--;
++                                }
++                                int32_t cur = 0, peak = 0;
++                                for (int32_t p = 0; p <= max_ip; p++) {
++                                        cur += delta[p];
++                                        if (cur > peak)
++                                                peak = cur;
++                                }
++                                free(delta);
++                                if ((uint32_t)peak > budget) {
++                                        ralloc_free(c->nodes.info);
++                                        c->nodes.info = NULL;
++                                        c->nodes.alloc_count = 0;
++                                        return NULL;
++                                }
++                        }
++                }
++        }
++
+         c->g = ra_alloc_interference_graph(c->compiler->regs, num_ra_nodes);
+         ra_set_select_reg_callback(c->g, v3d_ra_select_callback, &callback_data);
+ 
+@@ -1629,6 +1748,9 @@
+         int ip = 0;
+         int last_ldvary_ip = -1;
+         bool has_payload = stage_has_payload(c);
++        struct ip_list r4_ips = { 0 };
++        struct ip_list rf0_ips = { 0 };
++        struct ip_list thrsw_ips = { 0 };
+         vir_for_each_inst_inorder(inst, c) {
+                 inst->ip = ip++;
+ 
+@@ -1648,11 +1770,38 @@
+ 
+                 update_graph_and_reg_classes_for_inst(c, acc_nodes,
+                                                       implicit_rf_nodes,
++                                                      &r4_ips, &rf0_ips,
++                                                      &thrsw_ips,
+                                                       last_ldvary_ip,
+                                                       has_payload,
+                                                       inst);
+         }
+ 
++        if (r4_ips.count || rf0_ips.count || thrsw_ips.count) {
++                for (uint32_t i = 0; i < c->num_temps; i++) {
++                        int32_t s = c->temp_start[i];
++                        int32_t e = c->temp_end[i];
++                        if (s + 1 >= e)
++                                continue;
++                        if (ip_list_has_strictly_between(&r4_ips, s, e)) {
++                                ra_add_node_interference(c->g,
++                                                         temp_to_node(c, i),
++                                                         acc_nodes[4]);
++                        }
++                        if (ip_list_has_strictly_between(&rf0_ips, s, e)) {
++                                ra_add_node_interference(c->g,
++                                                         temp_to_node(c, i),
++                                                         implicit_rf_nodes[0]);
++                        }
++                        if (ip_list_has_strictly_between(&thrsw_ips, s, e)) {
++                                set_temp_class_bits(c, i, CLASS_BITS_PHYS);
++                        }
++                }
++        }
++        free(r4_ips.data);
++        free(rf0_ips.data);
++        free(thrsw_ips.data);
++
+         /* Flag the nodes that are used in the last instructions of the program
+          * (there are some registers that cannot be used in the last 3
+          * instructions). We only do this for fragment shaders, because the idea
+@@ -1671,23 +1820,49 @@
+                                   choose_reg_class_for_temp(c, i));
+         }
+ 
+-        /* Add register interferences based on liveness data */
++        /* Add register interferences based on liveness data using an
++         * O(N log N + E) interval sweep instead of an O(N^2) all-pairs scan.
++         */
++        struct temp_interval *ivs =
++                c->num_temps ? malloc(c->num_temps * sizeof(*ivs)) : NULL;
++        struct temp_interval *active =
++                c->num_temps ? malloc(c->num_temps * sizeof(*active)) : NULL;
++        uint32_t num_ivs = 0;
+         for (uint32_t i = 0; i < c->num_temps; i++) {
+-                /* And while we are here, let's also flag nodes for
+-                 * unused temps.
+-                 */
+-                if (c->temp_start[i] > c->temp_end[i])
++                if (c->temp_start[i] > c->temp_end[i]) {
+                         c->nodes.info[temp_to_node(c, i)].unused = true;
+-
+-                for (uint32_t j = i + 1; j < c->num_temps; j++) {
+-                        if (interferes(c->temp_start[i], c->temp_end[i],
+-                                       c->temp_start[j], c->temp_end[j])) {
+-                                ra_add_node_interference(c->g,
+-                                                         temp_to_node(c, i),
+-                                                         temp_to_node(c, j));
++                        continue;
++                }
++                ivs[num_ivs++] = (struct temp_interval) {
++                        .start = c->temp_start[i],
++                        .end = c->temp_end[i],
++                        .temp = i,
++                        .node = temp_to_node(c, i),
++                };
++        }
++        if (num_ivs > 1)
++                qsort(ivs, num_ivs, sizeof(*ivs), cmp_temp_interval);
++
++        uint32_t num_active = 0;
++        for (uint32_t i = 0; i < num_ivs; i++) {
++                const struct temp_interval cur = ivs[i];
++                uint32_t write = 0;
++                for (uint32_t a = 0; a < num_active; a++) {
++                        if (active[a].end <= cur.start)
++                                continue;
++                        active[write++] = active[a];
++                        if (interferes(active[a].start, active[a].end,
++                                       cur.start, cur.end)) {
++                                ra_add_node_interference(c->g, active[a].node,
++                                                         cur.node);
+                         }
+                 }
++                num_active = write;
++                if (cur.end > cur.start)
++                        active[num_active++] = cur;
+         }
++        free(active);
++        free(ivs);
+ 
+         /* Debug option to force a bit of TMU spilling, for running
+          * across conformance tests to make sure that spilling works.
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -378,7 +378,8 @@
+ 
+         v3d_optimize_nir(NULL, s);
+ 
+-        NIR_PASS(_, s, nir_lower_var_copies);
++        bool lower_progress = false;
++        NIR_PASS(lower_progress, s, nir_lower_var_copies);
+ 
+         /* Get rid of base CS sys vals */
+         if (s->info.stage == MESA_SHADER_COMPUTE) {
+@@ -386,11 +387,12 @@
+                         .has_base_global_invocation_id = false,
+                         .has_base_workgroup_id = false,
+                 };
+-                NIR_PASS(_, s, nir_lower_compute_system_values, &cs_options);
++                NIR_PASS(lower_progress, s, nir_lower_compute_system_values, &cs_options);
+         }
+ 
+         /* Get rid of split copies */
+-        v3d_optimize_nir(NULL, s);
++        if (lower_progress)
++                v3d_optimize_nir(NULL, s);
+ 
+         NIR_PASS(_, s, nir_remove_dead_variables, nir_var_function_temp, NULL);
+ 
+diff --git a/src/util/register_allocate.c b/src/util/register_allocate.c
+--- a/src/util/register_allocate.c
++++ b/src/util/register_allocate.c
+@@ -526,14 +526,14 @@
+ static void
+ ra_set_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
+ {
+-   unsigned index = ra_get_adjacency_bit_index(n1, n2);
++   uint64_t index = ra_get_adjacency_bit_index(n1, n2);
+    BITSET_SET(g->adjacency, index);
+ }
+ 
+ static void
+ ra_clear_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
+ {
+-   unsigned index = ra_get_adjacency_bit_index(n1, n2);
++   uint64_t index = ra_get_adjacency_bit_index(n1, n2);
+    BITSET_CLEAR(g->adjacency, index);
+ }
+ 
+@@ -634,8 +634,10 @@
+ ra_resize_interference_graph(struct ra_graph *g, unsigned int count)
+ {
+    g->count = count;
+-   if (count > g->alloc)
+-      ra_realloc_interference_graph(g, g->alloc * 2);
++   if (count > g->alloc) {
++      unsigned int next = g->alloc < 4096 ? g->alloc * 2 : g->alloc + 4096;
++      ra_realloc_interference_graph(g, MAX2(count, next));
++   }
+ }
+ 
+ void ra_set_select_reg_callback(struct ra_graph *g,

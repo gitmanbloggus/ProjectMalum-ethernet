@@ -350,7 +350,70 @@ def check_injected(kc: bytearray) -> int:
     return old_tramps[-1] + TRAMP_STRIDE
 
 
-def one_time_patches(kc: bytearray) -> None:
+# halt_all_cpus(reboot), found by its two printf strings: PSCI SYSTEM_RESET (reboot) or SYSTEM_OFF via the EL2 stub, which forwards them
+# to firmware. vma2's platform halt/restart targets a virtual power device the Pi does not have.
+HALT_PSCI = (
+    0xAA0003E1,  # mov  x1, x0
+    0xD2800100,  # movz x0, #0x0008
+    0xF2B08000,  # movk x0, #0x8400, lsl #16   (PSCI SYSTEM_OFF 0x84000008)
+    0x34000041,  # cbz  w1, 1f
+    0x91000400,  # add  x0, x0, #1             (PSCI SYSTEM_RESET 0x84000009)
+    0xD4000002,  # 1: hvc #0
+    0x14000000,  # b .
+)
+
+
+TEXT_EXEC_OFF, TEXT_EXEC_SIZE = 0x00F94000, 0x028D0000  # malum_xlate.py VMA2_TEXT_EXEC_*
+
+
+def find_function_by_strings(kc: bytes, needles: tuple[bytes, ...],
+                              text_off: int = TEXT_EXEC_OFF, text_size: int = TEXT_EXEC_SIZE) -> int:
+    """VA of the one function (PACIBSP start) that ADRP+ADD-references every needle string.
+
+    Release kernelcaches export only KPI symbols, so unexported functions are located this way.
+    """
+    targets: dict[int, int] = {}  # string VA -> needle index
+    for idx, needle in enumerate(needles):
+        pos = kc.find(needle)
+        while pos >= 0:
+            targets[VIRT_BASE + pos] = idx
+            pos = kc.find(needle, pos + 1)
+    if {targets[va] for va in targets} != set(range(len(needles))):
+        raise RuntimeError(f"not all of {needles} are present in the kernelcache")
+    pages = {va & ~0xFFF for va in targets}
+
+    funcs: list[set[int]] = [set() for _ in needles]
+    words = memoryview(kc)[text_off : text_off + text_size].cast("I")
+    for i in range(len(words) - 1):
+        w = words[i]
+        if (w & 0x9F000000) != 0x90000000:  # ADRP
+            continue
+        pc = VIRT_BASE + text_off + i * 4
+        imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
+        if imm & (1 << 20):
+            imm -= 1 << 21
+        page = (pc & ~0xFFF) + (imm << 12)
+        if page not in pages:
+            continue
+        add = words[i + 1]
+        rd = w & 31
+        if (add & 0xFFC00000) != 0x91000000 or (add >> 5) & 31 != rd:  # ADD Xd, Xd, #imm12
+            continue
+        idx = targets.get(page + ((add >> 10) & 0xFFF))
+        if idx is None:
+            continue
+        for back in range(i, max(i - 0x100, -1), -1):
+            if words[back] == 0xD503237F:  # PACIBSP
+                funcs[idx].add(VIRT_BASE + text_off + back * 4)
+                break
+    words.release()
+    common = set.intersection(*funcs)
+    if len(common) != 1:
+        raise RuntimeError(f"expected one function referencing {needles}, found {sorted(hex(v) for v in common)}")
+    return common.pop()
+
+
+def one_time_patches(kc: bytearray, halt_va: int) -> None:
     """Boot patches applied once to a fresh kernelcache (not shim relocation)."""
     def patch(va: int, expect: int, new_words: tuple[int, ...]) -> None:
         got = rd32(kc, va)
@@ -365,9 +428,12 @@ def one_time_patches(kc: bytearray) -> None:
     patch(0xFFFFFE0008AACA64, 0x36F80468, (0xD503201F,))
     # IOPCIDevice::extendedFindPCICapability: always walk the real capability list
     patch(0xFFFFFE000952D1B8, 0xB40002C9, (0x14000016,))
-    # SECURITY: SIP off (csr_active_config = 0x1fff), sealed-root hash authentication off, and the
+    # SECURITY: SIP off except the kernel debugger bit (csr_active_config = 0x1ff7; with 0x8 the debug=0x14e
+    # boot-arg takes effect and boot hangs), sealed-root hash authentication off, and the
     # mandatory sealed root snapshot lookup skipped. These remove integrity guarantees of a stock boot.
-    struct.pack_into("<I", kc, off(0xFFFFFE000794A3F8), 0x1FFF)
+    struct.pack_into("<I", kc, off(0xFFFFFE000794A3F8), 0x1FF7)
+    # csr_bootstrap zeroes csr_active_config before reading /chosen/asmb/lp-sip0 (absent here); keep 0x1ff7
+    patch(0xFFFFFE000A84A814, 0xB903FA9F, (0xD503201F,))
     patch(0xFFFFFE0009BCC3EC, 0xD503237F, (0x52800000, 0xD65F03C0))
     patch(0xFFFFFE0009BD431C, 0x360016C0, (0xD503201F,))
     # __darwin_trap_ignition_get_blob: return ENOENT instead of waiting forever for an AVP/SEP blob
@@ -397,11 +463,15 @@ def one_time_patches(kc: bytearray) -> None:
         if rd32(kc, va) != 0x52800022:
             raise RuntimeError(f"unexpected xART waitForFunction site at {va:#x}")
         wr32(kc, va, 0x52800002)
-    # AppleVirtualPlatformXART initialize_key / load / save: pacibsp -> ret (operate purely in RAM)
-    for va in (0xFFFFFE0008AAD5F4, 0xFFFFFE0008AAD76C, 0xFFFFFE0008AADAC0):
-        if rd32(kc, va) != 0xD503237F:
-            raise RuntimeError(f"unexpected XART method prologue at {va:#x}")
-        wr32(kc, va, 0xD65F03C0)
+    # AppleVirtualPlatformXART keeps xART seeds in memory only, with an all-zero derivation key:
+    # NOP the calls to initialize_key, load and save, which wait forever for IOAESAccelerator and
+    # AppleNVMeEAN (absent on BCM2712) under the xART gate and hang every AppleKeyStore client.
+    for va, expect in ((0xFFFFFE0008AAE410, 0x97FFFC78), (0xFFFFFE0008AAE428, 0x97FFFCD0),
+                       (0xFFFFFE0008AAE4C8, 0x97FFFD7D)):
+        patch(va, expect, (0xD503201F,))
+    # AppleImage4::start: skip kmod_expert_finalize, which waits forever for IOAESAccelerator under the expert
+    # lock, so AppleImage4 registers and IOKit can go quiet (InterfaceNamer otherwise times out after 240 s)
+    patch(0xFFFFFE000844379C, 0x94003509, (0xD503201F,))
     # AppleKeyStore::secureRoot+4: return false (skip blocking SecureRootName callback wait)
     VA_SECURE_ROOT = 0xFFFFFE00089AE00C
     if (rd32(kc, VA_SECURE_ROOT), rd32(kc, VA_SECURE_ROOT + 4)) != (0xD503237F, 0xA9BD57F6):
@@ -413,6 +483,7 @@ def one_time_patches(kc: bytearray) -> None:
         raise RuntimeError(f"unexpected _hw_crypt prologue at {VA_HW_CRYPT:#x}")
     hw_crypt = assemble_hw_crypt()
     kc[off(VA_HW_CRYPT):off(VA_HW_CRYPT) + len(hw_crypt)] = hw_crypt
+    patch(halt_va, 0xD503237F, HALT_PSCI)  # pacibsp
 
     # Allow mount(2) under protected system paths. libignition (pid 1) mounts
     # /System/Volumes/Preboot before the rest of the boot; the sandbox "System
@@ -481,7 +552,7 @@ def main() -> None:
     else:
         check_fresh(kc)
         install(kc, shim, syms)
-        one_time_patches(kc)
+        one_time_patches(kc, find_function_by_strings(bytes(kc), (b"MACH Reboot\n\0", b"CPU halted\n\0")))
 
     tmp = args.kc_out.with_name(args.kc_out.name + ".tmp")
     tmp.write_bytes(kc)

@@ -24,13 +24,16 @@ SRC   = Path(__file__).resolve().parent
 WORK  = Path(os.environ.get("MALUM_WORK_DIR", "build/work"))
 DT_IN = Path(os.environ.get("MALUM_DOWNLOADS_DIR", "build/downloads/macos27-27.2.1-26B131")) / "DeviceTree.vma2macosap.bin"
 KC_IMG = WORK / "vma2_arm64_e.img"
+ROOT_MATCH_SYSTEM = (b"<dict><key>IOProviderClass</key><string>AppleAPFSVolume</string><key>IOPropertyMatch</key>"
+                     b"<dict><key>Role</key><array><string>System</string></array></dict></dict>\x00")
 TC_IMG = WORK / "ramdisk.trustcache.ext"
 RD_IMG = WORK / "ramdisk_gpt.raw"
 
 STAGE_ADDR      = 0x00080000
 MBOX_BUF_PA     = 0x06000000
 INITRD_STAGE_PA = 0x08000000  # Optional 358 MiB initramfs staging (if used)
-RP1_UART0_PA    = 0x1c00030000
+CONSOLE_UART_PA = {"rp1": 0x1c00030000, "debug": 0x107d001000}  # RP1 UART0 (GPIO14/15), J14 debug UART
+ARM_IO_BASE     = 0x1000000000
 VC_MBOX_PA      = 0x107c013880
 
 EL2_PA    = 0x40080000
@@ -57,7 +60,10 @@ def main():
     ap.add_argument("--trustcaches", default="", help="Comma-separated list of raw/IM4P TrustCache files to combine into a multi-module External TrustCache")
     ap.add_argument("--extra-bins", default="", help="Comma-separated list of ad-hoc signed Mach-O binaries whose CDHashes are injected into TrustCache v2 Module 0")
     ap.add_argument("--extra-cdhashes", default="", help="Comma-separated list of raw 40-hex-char SHA-256 CDHashes to inject into TrustCache v2 Module 0")
-    ap.add_argument("--root-dev", default="", help="Optional BSD root device, e.g. disk0s3")
+    ap.add_argument("--root-dev", default="",
+                    help="BSD root device, e.g. disk0s3, or 'system' to match the APFS System-role volume")
+    ap.add_argument("--console", choices=sorted(CONSOLE_UART_PA), default="rp1",
+                    help="serial console: rp1 (GPIO14/15, default) or debug (J14 3-pin connector)")
     ap.add_argument("--extra-args", default="ravyn_pi5=1", help="Extra XNU boot-args (default: ravyn_pi5=1)")
     ap.add_argument("--random-seed", default=None,
                     help="512 hex chars fixing the DT random-seed property; for reproducible/"
@@ -86,6 +92,7 @@ def main():
                 f"ERROR: --random-seed must encode 256 bytes (512 hex chars), got {len(dt_random_seed)}"
             )
 
+    uart_pa = CONSOLE_UART_PA[args.console]
     mem_size = 0x1BC000000 if args.mem_gb == 7 else MEM_SIZE
     fb_width, fb_height, fb_stride, fb_reserve = 1024, 768, 4096, 4 * 1024 * 1024
     fb_fallback_pa = PHYS_BASE + mem_size - fb_reserve
@@ -95,7 +102,7 @@ def main():
     ld_script = SRC / "malum_el2.ld"
     subprocess.run([
         "aarch64-linux-gnu-gcc", "-ffreestanding", "-nostdlib", "-Os", "-Wall", "-Wextra", "-Werror", "-mcpu=cortex-a76",
-        "-DTARGET_PI5", "-Wl,-T," + str(ld_script),
+        "-DTARGET_PI5", f"-DMALUM_UART_BASE={uart_pa:#x}ULL", "-Wl,-T," + str(ld_script),
         str(SRC / "malum_el2.S"), str(SRC / "malum_el2.c"),
         "-o", str(WORK / "vma2_el2_pi5.elf")
     ], check=True)
@@ -108,7 +115,8 @@ def main():
 
     # 2. Patch Apple DeviceTree.vma2macosap.bin for REAL Raspberry Pi 5 (BCM2712)
     dt = DeviceTree(DT_IN.read_bytes())
-    dt.resolve_placeholders()
+    for line in dt.resolve_placeholders():
+        print(f"[PI5-M27] DT placeholder {line}")
 
     def _macho_cdhashes(bin_path: Path) -> list:
         import hashlib
@@ -155,7 +163,7 @@ def main():
 
     if args.trustcaches:
         # build_external_tc merges all-v2 inputs into one sorted module so XNU
-        # loads 100% of entries, and packs mixed v1/v2 inputs as raw modules.
+        # loads 100% of entries, and packs mixed v1/v2 inputs as at most two modules.
         mod_paths = [Path(p.strip()) for p in args.trustcaches.split(",") if p.strip()]
         extra_hashes: list[bytes] = []
         if args.extra_bins:
@@ -165,7 +173,12 @@ def main():
                     print(f"[PI5-M27] Added TrustCache CDHash for {bp.name}: {cdh.hex()}")
         if args.extra_cdhashes:
             for hx in [x.strip() for x in args.extra_cdhashes.split(",") if x.strip()]:
-                cdh = bytes.fromhex(hx)
+                try:
+                    cdh = bytes.fromhex(hx)
+                except ValueError:
+                    raise SystemExit(f"ERROR: invalid CDHash hex: {hx!r}")
+                if len(cdh) != 20:
+                    raise SystemExit(f"ERROR: CDHash must be 20 bytes (40 hex chars): {hx!r}")
                 extra_hashes.append(cdh)
                 print(f"[PI5-M27] Added raw TrustCache CDHash: {cdh.hex()}")
         tc_blob = build_external_tc([p.read_bytes() for p in mod_paths], extra_hashes)
@@ -174,7 +187,7 @@ def main():
             n_entries = struct.unpack_from("<I", tc_blob, first_off + 20)[0]
             print(f"[PI5-M27] Merged {len(mod_paths)} TrustCache v2 files -> 1 module ({n_entries:,} entries, {len(tc_blob):,} B)")
         else:
-            print(f"[PI5-M27] Packed {len(mod_paths)} TrustCache modules ({len(tc_blob):,} B)")
+            print(f"[PI5-M27] Packed {len(mod_paths)} TrustCache modules into {n_mods} module(s) ({len(tc_blob):,} B)")
     elif args.trustcache is not None:
         raw_tc = unwrap_im4p(args.trustcache.read_bytes())
         tc_blob = struct.pack("<II", 1, 8) + raw_tc if (len(raw_tc) >= 4 and struct.unpack_from("<I", raw_tc, 0)[0] in (1, 2)) else raw_tc
@@ -219,6 +232,9 @@ def main():
         # group directory name.
         dt.put("/device-tree/chosen", "boot-uuid", args.preboot_uuid.encode() + b"\x00")
         dt.put("/device-tree/chosen", "apfs-preboot-uuid", args.preboot_uuid.encode() + b"\x00")
+    if args.root_dev == "system":
+        # IOFindBSDRoot prefers this over rd=; APFS container numbering (iSC vs main) varies between boots
+        dt.put("/device-tree/chosen", "root-matching", ROOT_MATCH_SYSTEM)
 
     # 4 Cortex-A76 cores (vmpidr_el2 virtualizes MPIDR=0..3 so cpuN/reg stays 0..3!)
     for i in range(4, 32):
@@ -236,7 +252,7 @@ def main():
 
     # BCM2712 + RP1 high-MMIO /arm-io window: 0x10_0000_0000 .. 0x1f_ffff_ffff
     dt.set("/device-tree/arm-io", "ranges", struct.pack("<QQQ", 0, 0x1000000000, 0x1000000000))
-    dt.set("/device-tree/arm-io/uart0", "reg", struct.pack("<QQ", 0x0c00030000, 0x1000))  # 0x1c00030000 (RP1 PL011)
+    dt.set("/device-tree/arm-io/uart0", "reg", struct.pack("<QQ", uart_pa - ARM_IO_BASE, 0x1000))
     dt.set("/device-tree/arm-io/gic", "compatible", b"ARM,gicv2\x00")
     dt.set("/device-tree/arm-io/gic", "reg", struct.pack("<QQQQ", 0x7fff9000, 0x1000, 0x7fffa000, 0x2000))  # GIC-400!
 
@@ -288,7 +304,7 @@ def main():
         parts.append(f"cpus={args.cpus}")
     if args.extra_args:
         parts.append(args.extra_args.strip())
-    if args.root_dev:
+    if args.root_dev and args.root_dev != "system":
         parts.append(f"rd={args.root_dev}")
     elif rd_sz:
         parts.append("rd=disk1s1 -s")
@@ -325,7 +341,7 @@ _start:
 
 real_start:
     msr     daifset, #0xf
-    ldr     x20, ={hex(RP1_UART0_PA)}
+    ldr     x20, ={hex(uart_pa)}
     adr     x0, msg_banner
     bl      puts
 
@@ -378,6 +394,7 @@ real_start:
     bl      puts
     ldr     x0, ={hex(INITRD_STAGE_PA)}
     ldr     x1, ={hex(RD_PA)}
+    ldr     x2, ={hex(align64(rd_sz))}  /* puts clobbers x2 */
     bl      copy64
 skip_rd:
 

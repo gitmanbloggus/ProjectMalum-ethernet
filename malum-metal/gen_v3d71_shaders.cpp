@@ -371,12 +371,11 @@ nir_shader *make_2d_tex_rgba16f_fs() {
     nir_def *c01 = fetch_rgba16f_clamped(&b, x0, y1, w_m1, h_m1, pitch_u64);
     nir_def *c11 = fetch_rgba16f_clamped(&b, x1, y1, w_m1, h_m1, pitch_u64);
 
-    nir_def *lin = nir_flrp(&b, nir_flrp(&b, c00, c10, tx), nir_flrp(&b, c01, c11, tx), ty);
-    nir_def *sr = linear_to_srgb_ch(&b, nir_channel(&b, lin, 0));
-    nir_def *sg = linear_to_srgb_ch(&b, nir_channel(&b, lin, 1));
-    nir_def *sb = linear_to_srgb_ch(&b, nir_channel(&b, lin, 2));
-    nir_def *sa = nir_fmin(&b, nir_fmax(&b, nir_channel(&b, lin, 3), nir_imm_float(&b, 0.0f)), nir_imm_float(&b, 1.0f));
-    nir_store_var(&b, out_col, nir_fmul(&b, nir_vec4(&b, sr, sg, sb, sa), tint), 0xf);
+    /* WindowServer RGBA16Float (pf=115) surfaces already carry sRGB-encoded halves (see f1eb6dc);
+     * clamp directly to [0, 1] without applying a second linear->sRGB transfer curve. */
+    nir_def *val = nir_flrp(&b, nir_flrp(&b, c00, c10, tx), nir_flrp(&b, c01, c11, tx), ty);
+    nir_def *clamped = nir_fmin(&b, nir_fmax(&b, val, nir_imm_float(&b, 0.0f)), nir_imm_float(&b, 1.0f));
+    nir_store_var(&b, out_col, nir_fmul(&b, clamped, tint), 0xf);
     return b.shader;
 }
 

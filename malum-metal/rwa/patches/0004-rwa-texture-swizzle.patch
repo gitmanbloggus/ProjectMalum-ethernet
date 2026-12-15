@@ -1,0 +1,102 @@
+diff -u a/air_metal.c b/air_metal.c
+--- a/air_metal.c	2026-12-14 10:08:47.373931114 -0600
++++ b/air_metal.c	2026-12-14 10:08:47.375885935 -0600
+@@ -251,6 +251,7 @@
+    struct pipe_resource *res;
+    struct pipe_sampler_view *view;  /* made when a dispatch first samples it, then kept */
+    enum pipe_format format;         /* a VIEW's format (rwa_texture_view); NONE: the resource's */
++   uint32_t swizzle;                /* MTLTextureSwizzleChannels (0 or 0x05040302 = identity) */
+    struct rwa_texture_shape shape;
+    const char *format_name;         /* the MTLPixelFormat, spelled out */
+    unsigned layers;                 /* array slices, or the six faces of a cube */
+@@ -2771,13 +2772,19 @@
+  * the same size a texel (MTLTexture's -newTextureViewWithPixelFormat:): the window
+  * server reads its BGRA8 layers through _sRGB views, and every one of them was nil. */
+ struct rwa_texture *
+-rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t why_size)
++rwa_texture_view_swizzle(struct rwa_texture *of, unsigned mtl_format, unsigned swizzle,
++                         char *why, size_t why_size)
+ {
+-   const struct rwa_pixel_format *fmt = pixel_format(mtl_format);
++   if (!of) {
++      say(why, why_size, "texture view requires a parent texture");
++      return NULL;
++   }
++   unsigned eff_fmt = mtl_format ? mtl_format : of->shape.pixel_format;
++   const struct rwa_pixel_format *fmt = pixel_format(eff_fmt);
+ 
+-   if (!of || !fmt) {
++   if (!fmt) {
+       say(why, why_size, "a view in MTLPixelFormat %u, which this library does not know",
+-          mtl_format);
++          eff_fmt);
+       return NULL;
+    }
+    if (util_format_get_blocksize(fmt->pipe) != util_format_get_blocksize(of->res->format)) {
+@@ -2792,11 +2799,28 @@
+    t->res = NULL;
+    pipe_resource_reference(&t->res, of->res);
+    t->format = fmt->pipe;
+-   t->shape.pixel_format = mtl_format;
++   t->shape.pixel_format = eff_fmt;
+    t->format_name = fmt->name;
++   t->swizzle = swizzle;
+    return t;
+ }
+ 
++struct rwa_texture *
++rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t why_size)
++{
++   return rwa_texture_view_swizzle(of, mtl_format, 0, why, why_size);
++}
++
++void
++rwa_texture_set_swizzle(struct rwa_texture *texture, unsigned swizzle)
++{
++   if (!texture || texture->swizzle == swizzle)
++      return;
++   texture->swizzle = swizzle;
++   if (texture->view)
++      pipe_sampler_view_reference(&texture->view, NULL);
++}
++
+ void
+ rwa_texture_destroy(struct rwa_texture *texture)
+ {
+@@ -5259,6 +5283,20 @@
+          if (!t->view) {
+             struct pipe_sampler_view tmpl = { 0 };
+             u_sampler_view_default_template(&tmpl, t->res, TEXFMT(t));
++            if (t->swizzle && t->swizzle != 0x05040302u) {
++               unsigned char base[6] = {
++                  PIPE_SWIZZLE_0, PIPE_SWIZZLE_1,
++                  tmpl.swizzle_r, tmpl.swizzle_g, tmpl.swizzle_b, tmpl.swizzle_a
++               };
++               unsigned c0 = (t->swizzle >>  0) & 0xffu;
++               unsigned c1 = (t->swizzle >>  8) & 0xffu;
++               unsigned c2 = (t->swizzle >> 16) & 0xffu;
++               unsigned c3 = (t->swizzle >> 24) & 0xffu;
++               tmpl.swizzle_r = c0 <= 5u ? base[c0] : tmpl.swizzle_r;
++               tmpl.swizzle_g = c1 <= 5u ? base[c1] : tmpl.swizzle_g;
++               tmpl.swizzle_b = c2 <= 5u ? base[c2] : tmpl.swizzle_b;
++               tmpl.swizzle_a = c3 <= 5u ? base[c3] : tmpl.swizzle_a;
++            }
+             t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
+             if (!t->view) {
+                say(why, why_size, "%s would not make a sampler view of the %s bound at "
+diff -u a/air_metal.h b/air_metal.h
+--- a/air_metal.h	2026-12-10 12:33:34.686009313 -0600
++++ b/air_metal.h	2026-12-14 10:08:47.374858622 -0600
+@@ -223,6 +223,12 @@
+  */
+ struct rwa_texture *rwa_texture_view(struct rwa_texture *of, unsigned pixel_format, char *why,
+                                      size_t why_size);
++/* Project Malum: texture view with Metal MTLTextureSwizzleChannels packed as 8 bits per channel
++ * (r | g<<8 | b<<16 | a<<24; 0=Zero, 1=One, 2=Red, 3=Green, 4=Blue, 5=Alpha; 0=identity).
++ * pixel_format == 0 keeps the parent texture's format. */
++struct rwa_texture *rwa_texture_view_swizzle(struct rwa_texture *of, unsigned pixel_format,
++                                             unsigned swizzle, char *why, size_t why_size);
++void rwa_texture_set_swizzle(struct rwa_texture *texture, unsigned swizzle);
+ struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
+ 					     const struct rwa_texture_shape *shape,
+ 					     int surface_id, unsigned offset,

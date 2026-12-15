@@ -94,6 +94,7 @@ struct alignas(16) ErstEntry {
 
 struct DmaPage {
     IOBufferMemoryDescriptor *md;
+    IOMemoryMap *nc_map; /* uncached alias of md; released before md so the page is unmapped when freed */
     uint8_t *nc_va;
     uint64_t pa;
 };
@@ -110,8 +111,18 @@ struct HidDeviceCtx {
     uint16_t report_desc_len;
     uint8_t proto; /* 1=keyboard, 2=mouse, 0=generic HID */
     uint8_t tr_pcs;
-    bool pending_report;
-    uint32_t report_logs;
+    uint8_t ep_addr;
+    uint8_t if_num;
+    uint8_t out_report_id;
+    uint8_t out_len;
+    uint8_t out_report[8];
+    volatile bool out_pending; /* set by setReport, sent by the worker loop (SET_REPORT on EP0) */
+    uint8_t err_logs;
+    uint8_t reset_cc;   /* completion code that halted the endpoint */
+    uint8_t fail_count; /* consecutive recoveries without a good report */
+    bool needs_reset;
+    bool got_report;
+    bool pending_report; /* transfer completed; deliver handleReport outside hc.lock, then re-arm */
     uint32_t tr_enq;
     DmaPage ep_ring;
     DmaPage report_buf;
@@ -185,6 +196,15 @@ struct BulkTransportCtx {
     DmaBuffer xfer_buf;
 };
 
+struct PendingHidCleanup {
+    void *iohid_obj;
+    IOMemoryDescriptor *report_md;
+    DmaPage ep_ring;
+    DmaPage report_buf;
+};
+
+inline constexpr uint32_t kMaxPendingHidCleanup = 32u;
+
 struct UsbDriverState {
     XhciController hc[kNumControllers];
     HidDeviceCtx hid[kMaxHidDevs];
@@ -195,8 +215,8 @@ struct UsbDriverState {
     uint64_t *prov_vptr;
     uint64_t *hid_vptr;
     bool hid_class_ready;
-    void *pending_term[32];
-    uint32_t pending_term_count;
+    PendingHidCleanup pending_hid[kMaxPendingHidCleanup];
+    uint32_t pending_hid_count;
 };
 
 UsbDriverState *g_usb = nullptr;
@@ -217,7 +237,10 @@ bool alloc_dma_page(DmaPage &pg) noexcept {
     if (!cached) return false;
     mem_zero(cached, kHostPageSize);
     cpu_cache_clean_inv(cached, kHostPageSize);
-    const uintptr_t nc = kpi_ml_io_map(pa, kHostPageSize);
+    constexpr uint32_t kIOMapInhibitCache = 0x100u;
+    pg.nc_map = kpi_IOMemoryDescriptor_map(md, kIOMapInhibitCache);
+    if (!pg.nc_map) return false;
+    const uintptr_t nc = kpi_IOMemoryMap_getVirtualAddress(pg.nc_map);
     if (!nc) return false;
     pg.pa = pa;
     pg.nc_va = reinterpret_cast<uint8_t *>(nc);
@@ -225,6 +248,10 @@ bool alloc_dma_page(DmaPage &pg) noexcept {
 }
 
 void free_dma_page(DmaPage &pg) noexcept {
+    if (pg.nc_map) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(pg.nc_map));
+        pg.nc_map = nullptr;
+    }
     if (pg.md) {
         auto *md = reinterpret_cast<IOMemoryDescriptor *>(pg.md);
         kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
@@ -345,6 +372,35 @@ IOReturn hid_newReportDescriptor(const void *self, IOMemoryDescriptor **out_desc
     return kIOReturnSuccess;
 }
 
+/* Output reports (keyboard LEDs): latch the newest one; the worker loop sends it, so this never takes hc.lock. */
+IOReturn hid_setReport(void *self, IOMemoryDescriptor *report, uint32_t type, uint32_t options) noexcept {
+    HidDeviceCtx *ctx = hid_ctx_of(self);
+    if (!ctx || !report) return kIOReturnBadArgument;
+    if (type != 1u /* kIOHIDReportTypeOutput */) return kIOReturnUnsupported;
+    const IOByteCount len = kpi_IOMemoryDescriptor_getLength(report);
+    if (len == 0u || len > sizeof(ctx->out_report)) return kIOReturnBadArgument;
+    ctx->out_len = static_cast<uint8_t>(kpi_IOMemoryDescriptor_readBytes(report, 0u, ctx->out_report, len));
+    ctx->out_report_id = static_cast<uint8_t>(options & 0xFFu);
+    __asm__ volatile("dmb ish" ::: "memory");
+    ctx->out_pending = true;
+    return kIOReturnSuccess;
+}
+
+struct IOHIDCompletion {
+    void *target;
+    void (*action)(void *target, void *parameter, IOReturn status, uint32_t buffer_size_remaining);
+    void *parameter;
+};
+
+IOReturn hid_setReportAsync(void *self, IOMemoryDescriptor *report, uint32_t type, uint32_t options, uint32_t,
+                            IOHIDCompletion *completion) noexcept {
+    const IOReturn ret = hid_setReport(self, report, type, options);
+    if (completion && completion->action) {
+        completion->action(completion->target, completion->parameter, ret, 0u);
+    }
+    return ret;
+}
+
 bool ensure_hid_classes() noexcept {
     if (g_usb->hid_class_ready) return true;
     IOService *resources = kpi_IOService_getResourceService();
@@ -389,6 +445,8 @@ bool ensure_hid_classes() noexcept {
     set_vslot(g_usb->hid_vptr, kpi::kSlotHidNewPrimaryUsageNumber, hid_newPrimaryUsageNumber);
     set_vslot(g_usb->hid_vptr, kpi::kSlotHidNewPrimaryUsagePageNumber, hid_newPrimaryUsagePageNumber);
     set_vslot(g_usb->hid_vptr, kpi::kSlotHidNewReportDescriptor, hid_newReportDescriptor);
+    set_vslot(g_usb->hid_vptr, kpi::kSlotHidSetReport, hid_setReport);
+    set_vslot(g_usb->hid_vptr, kpi::kSlotHidSetReportAsync, hid_setReportAsync);
 
     g_usb->hid_class_ready = true;
     return true;
@@ -414,6 +472,8 @@ bool publish_iohid_device(HidDeviceCtx &ctx) noexcept {
     kpi_IORegistryEntry_setPropU64(svc, "ProductID", ctx.pid, 32u);
     kpi_IORegistryEntry_setPropU64(svc, "PrimaryUsagePage", 0x01u, 32u);
     kpi_IORegistryEntry_setPropU64(svc, "PrimaryUsage", ctx.proto == 2u ? 0x02u : 0x06u, 32u);
+    /* Keyboard driver personalities only match interfaces that carry HIDDefaultBehavior */
+    kpi_IORegistryEntry_setPropStr(svc, "HIDDefaultBehavior", "");
     if (!kpi_IOService_attach(svc, g_usb->usb_provider)) return false;
     if (!kpi_IOHIDDevice_start(obj, g_usb->usb_provider)) return false;
     kpi_IOService_registerService(svc, 0u);
@@ -499,6 +559,8 @@ bool poll_event(XhciController &hc, Trb &out_evt) noexcept {
 }
 
 void arm_hid_intr_in(XhciController &hc, HidDeviceCtx &h) noexcept;
+void reset_halted_ep_locked(XhciController &hc, uint8_t slot_id, uint8_t dci, uint64_t ring_pa, uint32_t enq,
+                            uint8_t pcs) noexcept;
 
 void dispatch_hid_xfer_event_locked(XhciController &hc, const Trb &ev) noexcept {
     const uint8_t slot_id = static_cast<uint8_t>((ev.ctrl >> 24) & 0xFFu);
@@ -507,19 +569,70 @@ void dispatch_hid_xfer_event_locked(XhciController &hc, const Trb &ev) noexcept 
     for (uint32_t i = 0; i < kMaxHidDevs; ++i) {
         HidDeviceCtx &h = g_usb->hid[i];
         if (h.active && h.hc_idx == hc.idx && h.slot_id == slot_id && h.ep_dci == ep_id) {
-            if ((cc == usb::kCompSuccess || cc == usb::kCompShortPkt) && h.iohid_obj && h.report_md) {
-                /* Deliver the report after dropping hc.lock: handleReport enters the
-                 * IOHIDEventDriver callback path and must never run under our controller lock. */
-                h.pending_report = true;
-            } else {
-                if (cc != usb::kCompSuccess && cc != usb::kCompShortPkt && h.report_logs < 4u) {
-                    ++h.report_logs;
-                    klog("[RAVYN-USB] HID xfer error slot=%u ep=%u cc=%u\n", slot_id, ep_id, cc);
+            if (cc == usb::kCompSuccess || cc == usb::kCompShortPkt) {
+                h.fail_count = 0u;
+                if (!h.got_report) {
+                    h.got_report = true;
+                    klog("[RAVYN-USB] xHCI%u slot=%u ep=%u: first HID report\n", hc.idx, slot_id, ep_id);
                 }
-                arm_hid_intr_in(hc, h);
+                if (h.iohid_obj && h.report_md) {
+                    /* handleReport enters IOHIDEventDriver callbacks; deliver it from the worker
+                     * loop after hc.lock is dropped, then re-arm the endpoint there. */
+                    h.pending_report = true;
+                    return;
+                }
+            } else {
+                if (h.err_logs < 8u) {
+                    ++h.err_logs;
+                    klog("[RAVYN-USB] xHCI%u slot=%u ep=%u: HID xfer cc=%u\n", hc.idx, slot_id, ep_id, cc);
+                }
+                /* Recovery runs from the worker loop so command waits never nest */
+                h.reset_cc = static_cast<uint8_t>(cc);
+                h.needs_reset = true;
+                return;
             }
+            arm_hid_intr_in(hc, h);
             return;
         }
+    }
+}
+
+bool usb_control_xfer(XhciController &hc, uint8_t slot_id, uint8_t bmReq, uint8_t bReq, uint16_t wVal,
+                      uint16_t wIdx, uint16_t wLen, uint8_t *out_data, uint32_t *out_got) noexcept;
+
+inline constexpr uint8_t kMaxHidRecoveries = 5u;
+
+/* Reset halted HID interrupt endpoints; a STALL (cc=6) also needs CLEAR_FEATURE(ENDPOINT_HALT). */
+void recover_hid_eps_locked(XhciController &hc) noexcept {
+    for (uint32_t i = 0; i < kMaxHidDevs; ++i) {
+        HidDeviceCtx &h = g_usb->hid[i];
+        if (!h.active || h.hc_idx != hc.idx || !h.needs_reset) continue;
+        h.needs_reset = false;
+        if (++h.fail_count > kMaxHidRecoveries) {
+            klog("[RAVYN-USB] xHCI%u slot=%u ep=%u: giving up after %u failed recoveries\n", hc.idx,
+                 h.slot_id, h.ep_dci, kMaxHidRecoveries);
+            continue;
+        }
+        reset_halted_ep_locked(hc, h.slot_id, h.ep_dci, h.ep_ring.pa, h.tr_enq, h.tr_pcs);
+        if (h.reset_cc == usb::kCompStall) {
+            (void)usb_control_xfer(hc, h.slot_id, 0x02u, 1u /* CLEAR_FEATURE */, 0u /* ENDPOINT_HALT */,
+                                   h.ep_addr, 0u, nullptr, nullptr);
+        }
+        arm_hid_intr_in(hc, h);
+    }
+}
+
+/* SET_REPORT(Output) for reports latched by hid_setReport. */
+void send_hid_output_reports_locked(XhciController &hc) noexcept {
+    for (uint32_t i = 0; i < kMaxHidDevs; ++i) {
+        HidDeviceCtx &h = g_usb->hid[i];
+        if (!h.active || h.hc_idx != hc.idx || !h.out_pending) continue;
+        h.out_pending = false;
+        __asm__ volatile("dmb ish" ::: "memory");
+        uint8_t buf[sizeof(h.out_report)];
+        mem_copy(buf, h.out_report, h.out_len);
+        (void)usb_control_xfer(hc, h.slot_id, 0x21u, 0x09u, static_cast<uint16_t>(0x0200u | h.out_report_id),
+                               h.if_num, h.out_len, buf, nullptr);
     }
 }
 
@@ -566,6 +679,17 @@ bool submit_cmd(XhciController &hc, uint32_t p0, uint32_t p1, uint32_t status, u
     return cc == 1u; /* Success */
 }
 
+/* Halted endpoint -> Stopped, and skip to our enqueue pointer (xHCI 4.6.8, 4.6.10). */
+void reset_halted_ep_locked(XhciController &hc, uint8_t slot_id, uint8_t dci, uint64_t ring_pa, uint32_t enq,
+                            uint8_t pcs) noexcept {
+    const uint32_t ep_slot = (static_cast<uint32_t>(dci) << 16) | (static_cast<uint32_t>(slot_id) << 24);
+    Trb comp{};
+    (void)submit_cmd(hc, 0u, 0u, 0u, (usb::kTrbResetEp << 10) | ep_slot, comp);
+    const uint64_t deq = (to_rp1_dma(ring_pa) + static_cast<uint64_t>(enq) * 16u) | (pcs ? 1ULL : 0ULL);
+    (void)submit_cmd(hc, static_cast<uint32_t>(deq & 0xFFFFFFFFULL), static_cast<uint32_t>(deq >> 32), 0u,
+                     (usb::kTrbSetTrDeq << 10) | ep_slot, comp);
+}
+
 uint32_t g_last_ctrl_cc = 0u;
 
 bool usb_control_xfer(XhciController &hc, uint8_t slot_id,
@@ -607,6 +731,9 @@ bool usb_control_xfer(XhciController &hc, uint8_t slot_id,
     const uint32_t cc = (ev.status >> 24) & 0xFFu;
     if (cc != 1u && cc != 13u /* Short Packet */) {
         g_last_ctrl_cc = cc;
+        /* A STALL (e.g. a mouse rejecting SET_IDLE) halts EP0 until reset */
+        reset_halted_ep_locked(hc, slot_id, 1u, hc.ep0_ring[slot_id].pa, hc.ep0_enq[slot_id],
+                               hc.ep0_pcs[slot_id]);
         return false;
     }
     if (wLen > 0u && dir_in && out_data) {
@@ -795,16 +922,11 @@ void configure_and_scan_hub_locked(XhciController &hc, uint8_t hub_slot, uint32_
     uint8_t hd[16]{};
     uint32_t got = 0u;
     const uint16_t desc_val = (speed >= 4u) ? 0x2A00u : 0x2900u;
-    if (!usb_control_xfer(hc, hub_slot, 0xA0u, 6u, desc_val, 0u, 9u, hd, &got) || got < 7u) {
-        klog("[RAVYN-USB] Hub xHCI%u slot=%u descriptor read failed (got=%u)\n", hc.idx, hub_slot, got);
-        return;
-    }
+    if (!usb_control_xfer(hc, hub_slot, 0xA0u, 6u, desc_val, 0u, 9u, hd, &got) || got < 7u) return;
     const uint8_t nports = hd[2] > 15u ? 15u : hd[2];
     const uint32_t pwr_ms = static_cast<uint32_t>(hd[5]) * 2u + 20u;
-    klog("[RAVYN-USB] Hub xHCI%u slot=%u nports=%u chars=%02x%02x pwr2good=%u cur=%umA\n", hc.idx, hub_slot,
-         nports, hd[4], hd[3], hd[5], hd[6]);
 
-    /* Mark slot as a Hub via xHCI EVALUATE_CONTEXT (Hub=1, Number of Ports=nports) */
+    /* Mark slot as a Hub via CONFIGURE_ENDPOINT; xHCI 1.1 EVALUATE_CONTEXT ignores Hub/NumPorts/TTT */
     const uint32_t cs = hc.ctx_size;
     mem_zero(hc.in_ctx.nc_va, 512u);
     auto *icc = reinterpret_cast<volatile uint32_t *>(hc.in_ctx.nc_va + 0u * cs);
@@ -812,16 +934,18 @@ void configure_and_scan_hub_locked(XhciController &hc, uint8_t hub_slot, uint32_
     icc[1] = 0x01u; /* Evaluate Slot Context */
     slot[0] = (1u << 27) | (1u << 26) /* Hub=1 */ | (speed << 20) | (parent_route & 0xFFFFFu);
     slot[1] = ((root_port_idx + 1u) << 16) | (static_cast<uint32_t>(nports) << 24);
+    slot[2] = (speed == 3u) ? ((static_cast<uint32_t>(hd[3] >> 5) & 0x3u) << 16) : 0u; /* TT Think Time */
     __asm__ volatile("dsb st" ::: "memory");
     Trb comp{};
     const uint64_t in_dma = to_rp1_dma(hc.in_ctx.pa);
-    (void)submit_cmd(hc, static_cast<uint32_t>(in_dma & 0xFFFFFFFFULL), static_cast<uint32_t>(in_dma >> 32),
-                     0u, (usb::kTrbEvaluateCtx << 10) | (static_cast<uint32_t>(hub_slot) << 24), comp);
+    if (!submit_cmd(hc, static_cast<uint32_t>(in_dma & 0xFFFFFFFFULL), static_cast<uint32_t>(in_dma >> 32),
+                    0u, (kTrbConfigEp << 10) | (static_cast<uint32_t>(hub_slot) << 24), comp)) {
+        klog("[RAVYN-USB] Hub xHCI%u slot=%u: CONFIGURE_ENDPOINT failed cc=%u\n", hc.idx, hub_slot,
+             (comp.status >> 24) & 0xFFu);
+    }
 
     for (uint8_t p = 1u; p <= nports; ++p) {
-        const bool pwrok =
-            usb_control_xfer(hc, hub_slot, 0x23u, 3u, usb::kHubFeatPortPower, p, 0u, nullptr, nullptr);
-        if (!pwrok) klog("[RAVYN-USB] Hub slot=%u SET_PORT_POWER(%u) failed\n", hub_slot, p);
+        (void)usb_control_xfer(hc, hub_slot, 0x23u, 3u, usb::kHubFeatPortPower, p, 0u, nullptr, nullptr);
     }
     udelay(pwr_ms * 1000u);
 
@@ -830,7 +954,6 @@ void configure_and_scan_hub_locked(XhciController &hc, uint8_t hub_slot, uint32_
         uint8_t pst[4]{};
         if (!usb_control_xfer(hc, hub_slot, 0xA3u, 0u, 0u, p, 4u, pst, &got) || got < 4u) continue;
         uint16_t st = static_cast<uint16_t>(pst[0] | (pst[1] << 8));
-        klog("[RAVYN-USB] Hub slot=%u port=%u status=%04x\n", hub_slot, p, st);
         if ((st & usb::kHubPortStatConn) == 0u) continue;
 
         /* Reset downstream hub port and enumerate attached device (tier 1 behind root hub) */
@@ -861,7 +984,6 @@ void configure_and_scan_hub_locked(XhciController &hc, uint8_t hub_slot, uint32_
 
 void teardown_slot_locked(XhciController &hc, uint8_t slot_id, uint32_t depth = 0u) noexcept {
     if (slot_id == 0u || slot_id > kMaxSlotsPerHc || !hc.slot_live[slot_id]) return;
-    klog("[RAVYN-USB] teardown xHCI%u slot=%u depth=%u\n", hc.idx, slot_id, depth);
     hc.slot_live[slot_id] = 0u;
     /* Devices behind a hub have their own slots: tear those down first (max 5 hub tiers). */
     if (depth < 5u) {
@@ -873,26 +995,46 @@ void teardown_slot_locked(XhciController &hc, uint8_t slot_id, uint32_t depth = 
     }
     hc.slot_parent[slot_id] = 0u;
 
+    /* Stop the controller using this slot's rings before any of them is freed: until Disable Slot completes it
+     * may still DMA into the endpoint rings and report buffers. */
+    Trb comp{};
+    (void)submit_cmd(hc, 0u, 0u, 0u, (usb::kTrbDisableSlot << 10) | (static_cast<uint32_t>(slot_id) << 24),
+                     comp);
+    auto *dcbaa = reinterpret_cast<volatile uint64_t *>(hc.dcbaa.nc_va);
+    dcbaa[slot_id] = 0ULL;
+    __asm__ volatile("dsb st" ::: "memory");
+
     usb_stor::detach_slot(hc.idx, slot_id);
     for (uint32_t i = 0; i < kMaxHidDevs; ++i) {
         HidDeviceCtx &h = g_usb->hid[i];
         if (h.active && h.hc_idx == hc.idx && h.slot_id == slot_id) {
             h.active = false;
             h.pending_report = false;
-            if (h.iohid_obj) {
-                if (g_usb->pending_term_count < 32u) {
-                    g_usb->pending_term[g_usb->pending_term_count++] = h.iohid_obj;
-                } else {
-                    klog("[RAVYN-USB] pending terminate queue full\n");
-                }
+            h.needs_reset = false;
+            h.out_pending = false;
+            if (g_usb->pending_hid_count < kMaxPendingHidCleanup) {
+                PendingHidCleanup &pending = g_usb->pending_hid[g_usb->pending_hid_count++];
+                pending.iohid_obj = h.iohid_obj;
+                pending.report_md = h.report_md;
+                pending.ep_ring = h.ep_ring;
+                pending.report_buf = h.report_buf;
                 h.iohid_obj = nullptr;
-            }
-            if (h.report_md) {
-                kpi_OSObject_release(reinterpret_cast<const OSObject *>(h.report_md));
                 h.report_md = nullptr;
+                mem_zero(&h.ep_ring, sizeof(h.ep_ring));
+                mem_zero(&h.report_buf, sizeof(h.report_buf));
+            } else {
+                klog("[RAVYN-USB] pending HID cleanup queue full\n");
+                if (h.iohid_obj) {
+                    kpi_IOService_terminate(static_cast<IOService *>(h.iohid_obj), 0u);
+                    h.iohid_obj = nullptr;
+                }
+                if (h.report_md) {
+                    kpi_OSObject_release(reinterpret_cast<const OSObject *>(h.report_md));
+                    h.report_md = nullptr;
+                }
+                free_dma_page(h.ep_ring);
+                free_dma_page(h.report_buf);
             }
-            free_dma_page(h.ep_ring);
-            free_dma_page(h.report_buf);
         }
     }
     for (uint32_t i = 0; i < kMaxBulkDevs; ++i) {
@@ -904,12 +1046,6 @@ void teardown_slot_locked(XhciController &hc, uint8_t slot_id, uint32_t depth = 
             free_dma_buffer(b.xfer_buf);
         }
     }
-    Trb comp{};
-    (void)submit_cmd(hc, 0u, 0u, 0u, (usb::kTrbDisableSlot << 10) | (static_cast<uint32_t>(slot_id) << 24),
-                     comp);
-    auto *dcbaa = reinterpret_cast<volatile uint64_t *>(hc.dcbaa.nc_va);
-    dcbaa[slot_id] = 0ULL;
-    __asm__ volatile("dsb st" ::: "memory");
     free_dma_page(hc.dev_ctx[slot_id]);
     free_dma_page(hc.ep0_ring[slot_id]);
 }
@@ -1115,6 +1251,8 @@ void enumerate_device_locked(XhciController &hc, uint32_t port_idx, uint32_t spe
                 h->port_num = static_cast<uint8_t>(port_idx + 1u);
                 h->slot_id = slot_id;
                 h->ep_dci = static_cast<uint8_t>(((ep_addr & 0x0Fu) * 2u) + 1u);
+                h->ep_addr = ep_addr;
+                h->if_num = cur_if_num;
                 h->vid = vid;
                 h->pid = pid;
                 h->ep_mps = ep_mps ? ep_mps : 8u;
@@ -1165,8 +1303,15 @@ void enumerate_device_locked(XhciController &hc, uint32_t port_idx, uint32_t spe
                                 h->active = true;
                                 arm_hid_intr_in(hc, *h);
                             }
+                        } else {
+                            klog("[RAVYN-USB] xHCI%u slot=%u if#%u: HID CONFIGURE_ENDPOINT failed cc=%u\n",
+                                 hc.idx, slot_id, cur_if_num, (comp.status >> 24) & 0xFFu);
                         }
                     }
+                }
+                if (!h->active) {
+                    klog("[RAVYN-USB] xHCI%u slot=%u if#%u: HID not published (repDesc=%uB)\n", hc.idx,
+                         slot_id, cur_if_num, rep_got);
                 }
                 in_hid_if = false;
             }
@@ -1282,7 +1427,9 @@ void enumerate_device_locked(XhciController &hc, uint32_t port_idx, uint32_t spe
     }
 }
 
-void xhci_worker_thread(void *) noexcept {
+void xhci_worker_thread(void *) {
+    klog("[RAVYN-USB] worker start hc0=%u hc1=%u\n", g_usb->hc[0].online ? 1u : 0u,
+         g_usb->hc[1].online ? 1u : 0u);
     uint32_t tick = 0u;
     for (;;) {
         bool any_event = false;
@@ -1290,7 +1437,7 @@ void xhci_worker_thread(void *) noexcept {
             XhciController &hc = g_usb->hc[c];
             if (!hc.online) continue;
 
-            /* 1. Drain event ring, deferring HID report callbacks until lock release. */
+            /* 1. Drain events and run endpoint recovery while holding hc.lock. */
             {
                 platform::ScopedIoLock guard(hc.lock);
                 Trb ev{};
@@ -1301,31 +1448,24 @@ void xhci_worker_thread(void *) noexcept {
                         any_event = true;
                     }
                 }
+                recover_hid_eps_locked(hc);
+                send_hid_output_reports_locked(hc);
             }
 
-            /* 2. Deliver complete HID reports outside hc.lock, then re-arm. */
+            /* 2. Deliver completed HID reports outside hc.lock, then re-arm under it. */
             for (uint32_t i = 0; i < kMaxHidDevs; ++i) {
                 HidDeviceCtx &h = g_usb->hid[i];
                 if (!h.pending_report || h.hc_idx != hc.idx) continue;
                 h.pending_report = false;
                 if (h.active && h.iohid_obj && h.report_md) {
-                    if (h.report_logs < 12u) {
-                        const uint8_t *rp = h.report_buf.nc_va;
-                        __asm__ volatile("dsb ld" ::: "memory");
-                        klog("[RAVYN-USB] HID report #%u slot=%u ep=%u r0=%02x r1=%02x\n", h.report_logs + 1u,
-                             h.slot_id, h.ep_dci, rp ? rp[0] : 0u, rp ? rp[1] : 0u);
-                    }
-                    const IOReturn rr = kpi_IOHIDDevice_handleReport(h.iohid_obj, h.report_md, 0u, 0u);
-                    if (h.report_logs < 12u) {
-                        klog("[RAVYN-USB] HID report #%u ret=0x%x\n", h.report_logs + 1u, rr);
-                        ++h.report_logs;
-                    }
+                    __asm__ volatile("dsb ld" ::: "memory");
+                    (void)kpi_IOHIDDevice_handleReport(h.iohid_obj, h.report_md, 0u, 0u);
                 }
                 platform::ScopedIoLock guard(hc.lock);
                 if (h.active && h.hc_idx == hc.idx) arm_hid_intr_in(hc, h);
             }
 
-            /* 3. Periodic hot-plug port scan (~250ms), logging PORTSC transitions. */
+            /* 3. Periodic hot-plug port scan (~250ms). */
             {
                 platform::ScopedIoLock guard(hc.lock);
                 if ((tick & 63u) == 0u) {
@@ -1349,13 +1489,17 @@ void xhci_worker_thread(void *) noexcept {
             }
         }
 
-        /* 4. Run deferred IOHIDDevice termination outside hc.lock. */
-        while (g_usb->pending_term_count > 0u) {
-            void *obj = g_usb->pending_term[--g_usb->pending_term_count];
-            klog("[RAVYN-USB] terminate IOHID obj=0x%llx\n",
-                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(obj)));
-            kpi_IOService_terminate(static_cast<IOService *>(obj), 0u);
-            klog("[RAVYN-USB] terminate IOHID done\n");
+        /* 4. Run deferred IOHIDDevice termination and release its DMA resources outside hc.lock. */
+        while (g_usb->pending_hid_count > 0u) {
+            PendingHidCleanup pending = g_usb->pending_hid[--g_usb->pending_hid_count];
+            if (pending.iohid_obj) {
+                kpi_IOService_terminate(static_cast<IOService *>(pending.iohid_obj), 0u);
+            }
+            if (pending.report_md) {
+                kpi_OSObject_release(reinterpret_cast<const OSObject *>(pending.report_md));
+            }
+            free_dma_page(pending.ep_ring);
+            free_dma_page(pending.report_buf);
         }
 
         tick++;
@@ -1462,7 +1606,8 @@ bool init_controller(XhciController &hc, uint8_t idx, uint64_t phys) noexcept {
 
     /* Start xHCI host controller & power on all root-hub ports */
     op_wr32(hc, kOpUsbCmd, 1u /* RS */ | (1u << 2) /* INTE */);
-    for (uint32_t i = 0; i < 100u && (op_rd32(hc, kOpUsbSts) & 1u) != 0u; ++i) udelay(100u);
+    for (uint32_t i = 0; i < 1000u && (op_rd32(hc, kOpUsbSts) & 1u) != 0u; ++i)
+        udelay(100u);
 
     uint32_t conn_mask = 0u;
     for (uint32_t p = 0; p < hc.max_ports && p < 16u; ++p) {
@@ -1475,14 +1620,16 @@ bool init_controller(XhciController &hc, uint8_t idx, uint64_t phys) noexcept {
         if ((psc & 1u) != 0u) conn_mask |= (1u << p);
     }
 
-    hc.online = ((op_rd32(hc, kOpUsbSts) & 1u) == 0u);
-    klog("[RAVYN-USB] xHCI%u ONLINE! @ 0x%llx DWC3=0x%08x xHCI=0x%04x ports=%u slots=%u ctx=%uB sp=%u conn=0x%x\n",
-         idx, static_cast<unsigned long long>(phys), snpsid, hciv, hc.max_ports, hc.max_slots,
-         hc.ctx_size, max_sp, conn_mask);
+    const uint32_t sts = op_rd32(hc, kOpUsbSts);
+    hc.online = ((sts & 1u) == 0u);
+    klog("[RAVYN-USB] xHCI%u ONLINE! @ 0x%llx DWC3=0x%08x xHCI=0x%04x ports=%u slots=%u ctx=%uB sp=%u "
+         "conn=0x%x online=%u sts=0x%x\n",
+         idx, static_cast<unsigned long long>(phys), snpsid, hciv, hc.max_ports, hc.max_slots, hc.ctx_size,
+         max_sp, conn_mask, hc.online ? 1u : 0u, sts);
     return hc.online;
 }
 
-}  // namespace
+} // namespace
 
 bool register_usb() noexcept {
     if (g_usb) return true;
@@ -1498,7 +1645,8 @@ bool register_usb() noexcept {
         return false;
     }
 
-    kpi_IOCreateThread(xhci_worker_thread, nullptr);
+    void *worker = kpi_IOCreateThread(xhci_worker_thread, nullptr);
+    klog("[RAVYN-USB] worker thread=%p\n", worker);
     return true;
 }
 

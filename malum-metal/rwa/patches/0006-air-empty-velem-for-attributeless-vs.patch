@@ -1,0 +1,55 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -9157,13 +9157,22 @@
+     * unconfigured is fetched from it at stride 0 rather than from an empty VFD slot,
+     * and the generated stage and every attribute-less vertex module still draw with it.
+     */
++   /* Attribute-less non-generated vertex shaders (e.g. CA's VfxXgh, which reads
++    * vertex_id and pulls geometry from SSBOs) must bind 0 vertex elements so V3D
++    * emits its GFXH-930/GFXH-1602 dummy attribute with stride=0 and read counts=1
++    * for BOTH CS and VS. Binding a 1-element dummy state makes v3dx_draw skip the
++    * num_elements_to_emit==0 path and leave number_of_values_read_by_vertex_shader=0,
++    * causing VPM garbage vertex_id reads and RCL MMU faults on V3D 7.1. */
++   struct pipe_vertex_element dummy_elem = { 0 };
+    render->velem = render->vstate.count
+       ? device->pipe->create_vertex_elements_state(device->pipe, render->vstate.count,
+                                                    render->vstate.element)
+-      : device->pipe->create_vertex_elements_state(device->pipe, 1,
++      : render->generated_vertex
++      ? device->pipe->create_vertex_elements_state(device->pipe, 1,
+            &(struct pipe_vertex_element){
+               .src_offset = 0, .src_stride = 16, .vertex_buffer_index = 0,
+-              .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT });
++              .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT })
++      : device->pipe->create_vertex_elements_state(device->pipe, 0, &dummy_elem);
+    render->vbuf = pipe_buffer_create(device->screen, PIPE_BIND_VERTEX_BUFFER,
+                                      PIPE_USAGE_DEFAULT, sizeof(rwa_quad_verts));
+    if (!render->velem || !render->vbuf) {
+@@ -9771,7 +9780,7 @@
+     * quad.
+     */
+    struct pipe_vertex_buffer vbs[PIPE_MAX_ATTRIBS] = { 0 };
+-   unsigned nvb = 1;
++   unsigned nvb = 0;
+    if (vst->count) {
+       nvb = MIN2(vst->stream_count, (unsigned)PIPE_MAX_ATTRIBS);
+       for (unsigned k = 0; k < nvb; k++) {
+@@ -9785,7 +9794,8 @@
+          vbs[k].buffer_offset = (unsigned)s->offset;
+          pipe_resource_reference(&vbs[k].buffer.resource, s->buffer->res);
+       }
+-   } else {
++   } else if (render->generated_vertex) {
++      nvb = 1;
+       pipe_resource_reference(&vbs[0].buffer.resource, render->vbuf);
+    }
+    /* Elements first, buffers second, which is the order p_context.h requires of a
+@@ -9795,7 +9805,7 @@
+     * other order worked; it worked by permission and not by contract.
+     */
+    pipe->bind_vertex_elements_state(pipe, render->velem);
+-   pipe->set_vertex_buffers(pipe, nvb, vbs);
++   pipe->set_vertex_buffers(pipe, nvb, nvb ? vbs : NULL);
+ 
+    struct rwa_bound fbound = { 0 }, vbound = { 0 };
+    struct pipe_sampler_view *fetch_views[8] = { 0 };   /* (softpipe's framebuffer fetch, below) */

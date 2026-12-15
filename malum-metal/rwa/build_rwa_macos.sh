@@ -10,9 +10,17 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 DRM=$(cd "$HERE/../drm-xnu" && pwd)
 : "${AIR_SRC:?set AIR_SRC}" "${MACOS_SDK:?set MACOS_SDK}" "${WORK:?set WORK}"
 T=(-target arm64-apple-macos15.0 -isysroot "$MACOS_SDK")
-OUT="$WORK/out/rwa"
+OUT="${OUT:-$WORK/out/rwa}"
 mkdir -p "$OUT"
-INC=(-I"$HERE/.." -I"$HERE/shim" -I"$DRM" -I"$DRM/include" -I"$AIR_SRC" -I"$WORK/src/include" -I"$WORK/src/src" -I"$WORK/src/src/gallium/include"
+STAGE="$OUT/air-src"
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+cp "$AIR_SRC"/*.c "$AIR_SRC"/*.h "$STAGE/"
+for pf in "$HERE"/patches/*.patch; do
+    [ -e "$pf" ] || continue
+    patch -d "$STAGE" -p1 --batch --forward -s < "$pf"
+done
+INC=(-I"$HERE/.." -I"$HERE/shim" -I"$DRM" -I"$DRM/include" -I"$STAGE" -I"$WORK/src/include" -I"$WORK/src/src" -I"$WORK/src/src/gallium/include"
      -I"$WORK/src/src/gallium/auxiliary" -I"$WORK/src/src/gallium/winsys" -I"$WORK/src/src/gallium/drivers"
      -I"$WORK/src/src/compiler" -I"$WORK/src/src/compiler/nir"
      -I"$WORK/build/src" -I"$WORK/build/src/util" -I"$WORK/build/src/compiler" -I"$WORK/build/src/compiler/nir"
@@ -26,7 +34,7 @@ MESA_DEFS=$(cd "$WORK/build" && ninja -t commands src/gallium/drivers/v3d/libv3d
 CF+=($MESA_DEFS)
 OBJS=()
 for f in air_bitcode air_layout air_metallib air_module air_print air_to_nir air_intrinsics air_metal; do
-    clang "${CF[@]}" "${INC[@]}" -c "$AIR_SRC/$f.c" -o "$OUT/$f.o"
+    clang "${CF[@]}" "${INC[@]}" -c "$STAGE/$f.c" -o "$OUT/$f.o"
     OBJS+=("$OUT/$f.o")
 done
 clang "${CF[@]}" "${INC[@]}" -c "$DRM/malum_drm_xnu.c" -o "$OUT/malum_drm_xnu.o"

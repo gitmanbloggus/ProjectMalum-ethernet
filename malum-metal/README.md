@@ -2,6 +2,16 @@
 
 `malum-metal` implements a native macOS 27 `Metal.framework` GPU plugin (`arm64` + `arm64e` universal binary) backed directly by physical **Broadcom VideoCore VII (`V3D 7.1.7`, 16-QPU @ 1.0 GHz)** silicon via `malum-kext`.
 
+## Build
+
+From the repository root, on Pi OS (`sudo apt install clang lld`) or any Linux/macOS host with clang and LLVM's `ld64.lld`:
+
+```bash
+python3 malum-metal/build_malum_metal.py
+```
+
+This writes `build/malum-metal/RavynV3DMetal.bundle` and prints both slices' CDHashes. Pass `build/malum-metal/RavynV3DMetal.bundle/Contents/MacOS/RavynV3DMetal` to `malum_pack.py --extra-bins` so the plugin is in the trust cache, and install the bundle in `/System/Library/Extensions` and `/Library/GPUBundles` on the target.
+
 ## Architecture
 
 | File | Role |
@@ -11,7 +21,7 @@
 | `gen_v3d71_shaders.cpp` | Compiles our 29-program core QPU shader suite directly through Mesa's Broadcom V3D 7.1.7 compiler (`v3d_compile` + `v3d_compute_vpm_config`) at 4× thread occupancy with 0 register spills |
 | `v3d71_shaders_gen.h` | Generated 64-bit V3D 7.1.7 QPU machine code & uniform streams for 2D Solid, 2D Bilinear BGRA8, 2D Bilinear RGBA16Float→sRGB, 2D 2-Plane `RGB10A8_2P_XR10`, 2D 5-Tap Liquid Glass Blur, 3D Blinn-Phong Lit, 3D Blinn-Phong Textured, and CSD Compute (`cs_saxpy_f32`, `cs_fill_u32`) |
 | `malum_v3d_3d_game.m` | Native `Metal.framework` 3D hardware showcase & benchmark (rotating 3D torus + bilinear-textured cube + orbiting Z-buffered spheres + Liquid Glass HUD at `1280×720` and `1920×1080`) |
-| `build_malum_metal.py` | Freestanding cross-compiler (`clang` → `ld64.lld` → `arm64e` USERLAND24 chained-fixup converter → universal fat Mach-O + ad-hoc `CDHash` generator) |
+| `build_malum_metal.py` | Freestanding cross-compiler (`clang` → `ld64.lld` → `arm64e` USERLAND24 chained-fixup converter → universal fat Mach-O + ad-hoc `CDHash` generator), output as `build/malum-metal/RavynV3DMetal.bundle` |
 
 ## WindowServer Gallium path
 

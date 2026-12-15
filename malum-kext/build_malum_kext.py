@@ -32,6 +32,7 @@ SOURCES = [
     "vc_mailbox.cpp",
     "rtc_bcm2712.cpp",
     "sdhci_bcm2712.cpp",
+    "pcie_bcm2712.cpp",
     "nvme_bcm2712.cpp",
     "v3d71_hw.cpp",
     "malum_v3d_service.cpp",
@@ -105,6 +106,9 @@ def main() -> None:
         "-O2",
         "-mcpu=cortex-a76",
         "-mgeneral-regs-only",
+        # DMA rings and buffers are ml_io_map()ped as Device memory, where misaligned accesses fault;
+        # without this, clang merges byte loads (e.g. read_le16 at an odd offset) into ldurh.
+        "-mstrict-align",
         "-fno-pic",
         "-fno-pie",
         "-fno-exceptions",

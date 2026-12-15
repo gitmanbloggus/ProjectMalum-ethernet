@@ -12,7 +12,10 @@
 #include <stdint.h>
 
 #ifdef TARGET_PI5
-#define UART_BASE 0x1c00030000ULL
+#ifndef MALUM_UART_BASE
+#define MALUM_UART_BASE 0x1c00030000ULL /* RP1 UART0; malum_pack.py --console */
+#endif
+#define UART_BASE MALUM_UART_BASE
 #define GICD_BASE 0x107fff9000ULL
 #define GICC_BASE 0x107fffa000ULL
 #else
@@ -21,6 +24,8 @@
 
 #define KERNEL_ENTRY_PA (0x43004000ULL + (0x09ed0480ULL - 0x07004000ULL))
 #define BOOT_ARGS_PA    0x48280000ULL
+#define RAMDISK_PA 0x48400000ULL       /* malum_pack.py RD_PA */
+#define RAMDISK_STAGE_PA 0x08000000ULL /* malum_pack.py INITRD_STAGE_PA */
 #define MAX_CPUS        4
 
 #define HCR_IMO   (1ULL << 4)
@@ -397,6 +402,50 @@ void el2_handle_unhandled(TrapFrame *tf) {
 
 extern void enter_el1_kernel(uint64_t entry_pa, uint64_t x0_arg);
 
+static uint64_t apfs_fletcher64(const volatile uint32_t *blk) {
+    uint64_t s1 = 0, s2 = 0;
+    for (int i = 2; i < 1024; ++i) {
+        s1 = (s1 + blk[i]) % 0xFFFFFFFFULL;
+        s2 = (s2 + s1) % 0xFFFFFFFFULL;
+    }
+    uint64_t c1 = 0xFFFFFFFFULL - ((s1 + s2) % 0xFFFFFFFFULL);
+    uint64_t c2 = 0xFFFFFFFFULL - ((s1 + c1) % 0xFFFFFFFFULL);
+    return (c2 << 32) | c1;
+}
+
+/* Verify the ramdisk's APFS container superblock (Fletcher-64) at the firmware's load address
+ * and after stage 1 copied it, and report where the two first differ. */
+static void el2_check_ramdisk(void) {
+    const volatile uint32_t *src = (const volatile uint32_t *)RAMDISK_STAGE_PA;
+    const volatile uint32_t *dst = (const volatile uint32_t *)RAMDISK_PA;
+    if (dst[8] != 0x4253584EU) return; /* no "NXSB" at +32: no ramdisk staged */
+    uart_puts("[PI5-M27-EL2] Ramdisk NXSB cksum stored=");
+    uart_hex(dst[0] | ((uint64_t)dst[1] << 32));
+    uart_puts(" staged=");
+    uart_hex(apfs_fletcher64(src));
+    uart_puts(" copied=");
+    uart_hex(apfs_fletcher64(dst));
+    uart_puts("\n");
+    uint64_t diffs = 0, first = ~0ULL;
+    for (uint64_t i = 0; i < 1024; ++i) {
+        if (src[i] != dst[i]) {
+            if (first == ~0ULL) first = i;
+            ++diffs;
+        }
+    }
+    if (first != ~0ULL) {
+        uart_puts("[PI5-M27-EL2] Ramdisk copy differs: words=");
+        uart_hex(diffs);
+        uart_puts(" first@");
+        uart_hex(first * 4);
+        uart_puts(" staged=");
+        uart_hex(src[first]);
+        uart_puts(" copied=");
+        uart_hex(dst[first]);
+        uart_puts("\n");
+    }
+}
+
 void el2_secondary_main(uint64_t cpu_id) {
     if (cpu_id >= MAX_CPUS) { for (;;) __asm__ volatile("wfe"); }
     while (g_cpu_entry[cpu_id] == 0) {
@@ -439,6 +488,7 @@ void el2_main(void) {
     uart_puts(" CNTFRQ="); uart_hex(cntfrq); uart_puts("\n");
 
     el2_setup_cpu(0);
+    el2_check_ramdisk();
 
     uart_puts("[PI5-M27-EL2] Entering macOS 27.2.1 (26B131) EL1 @ ");
     uart_hex(KERNEL_ENTRY_PA);

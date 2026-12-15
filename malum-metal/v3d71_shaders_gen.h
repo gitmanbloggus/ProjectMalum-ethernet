@@ -233,7 +233,7 @@ static const RavynV3dShaderBlob kSh_p2d_glass_vs = {
     {2,2,4,0}
 };
 
-static const uint64_t kQpu_p2d_tex_rgba16f_fs[86] = {
+static const uint64_t kQpu_p2d_tex_rgba16f_fs[67] = {
     0x39013186bb03f000ULL, 0x5501d146bb103000ULL, 0x55028206051c3005ULL, 0x3902e1890503f008ULL,
     0x39033186bb03f000ULL, 0x5503d346bb303000ULL, 0x5504840e053c300dULL, 0x550544d105483010ULL,
     0x5586059405543013ULL, 0x398661970503f016ULL, 0x3986a19bf603f664ULL, 0x5440075cf625b624ULL,
@@ -242,31 +242,37 @@ static const uint64_t kQpu_p2d_tex_rgba16f_fs[86] = {
     0x07e00349781c11c6ULL, 0x29c0218b7929a009ULL, 0x0c0003107829a346ULL, 0x040003d67830b4c3ULL,
     0x39c021957903f010ULL, 0x05c0061979315016ULL, 0x29e021927c65a3c3ULL, 0x05e0235b7c012603ULL,
     0x0c20170d3865a01bULL, 0x0400021d3871570bULL, 0x39e0219e7c03f743ULL, 0x3880e18a4503f044ULL,
-    0x388161904503f7c2ULL, 0x3881b186bb03f000ULL, 0x0481e3534a01e183ULL, 0x55e006c97c293203ULL,
-    0x386021984f03f183ULL, 0x042023524a0091c5ULL, 0x54400782062986c3ULL, 0x5482c68807292783ULL,
-    0x388321810603f685ULL, 0x38837186bb03f000ULL, 0x3883e1964a03f34bULL, 0x540007594f29634bULL,
-    0x540007d54a2993ccULL, 0x540007060629574bULL, 0x380021890703f7cbULL, 0x380021840603f70cULL,
-    0x3800218d4503f182ULL, 0x540005524540d248ULL, 0x5400058b45412101ULL, 0x540004d90540b095ULL,
-    0x3800219a0503f216ULL, 0x380021980503f053ULL, 0x3800219c8503f640ULL, 0x380007dd85710680ULL,
-    0x3840005b85750600ULL, 0x380007824f6d01c5ULL, 0x540002034f2823ccULL, 0x54000246bc2837e3ULL,
-    0x38000707bc610063ULL, 0x540002c4bc1807a3ULL, 0x54000355bc1c02e2ULL, 0x54400296bc100362ULL,
-    0x55810053bc5402a2ULL, 0x5581808f07580205ULL, 0x544007d2074c024cULL, 0x5400015b4570448fULL,
-    0x540000c90541b01fULL, 0x380003cc052430cfULL, 0x38009746c5650706ULL, 0x380c03ca05143001ULL,
-    0x540091c6c5744746ULL, 0x3800041ef9283690ULL, 0x380c040b051c3002ULL, 0x54009206c5784786ULL,
-    0x3800048df92c35c3ULL, 0x380c0493f9203310ULL, 0x54001508f93d4143ULL, 0x54001586bb491000ULL,
-    0x540015473540e516ULL, 0x540015c6bb4cd000ULL, 0x382031873503f557ULL, 0x38003186bb03f000ULL,
-    0x38003186bb03f000ULL, 0x0000000000000000ULL
-};
-static const uint32_t kUCont_p2d_tex_rgba16f_fs[17] = {37,37,37,0,19,0,0,0,19,0,0,0,0,0,0,0,0};
-static const uint32_t kUData_p2d_tex_rgba16f_fs[17] = {0x0u,0x1u,0x2u,0xbf000000u,0x0u,0xfffffffau,0xfffffffau,0xfffffffau,0x0u,0xfffffffau,0x358637bdu,0x3ed55555u,0x3f870a3du,0x414eb852u,0x3b4d2e1cu,0xbd6147aeu,0xffffff84u};
-static const RavynV3dShaderBlob kSh_p2d_tex_rgba16f_fs = {
-    kQpu_p2d_tex_rgba16f_fs, 86u,
-    kUCont_p2d_tex_rgba16f_fs, kUData_p2d_tex_rgba16f_fs, 17u,
-    4u, 0u,
-    0u, 0u, 1u, 1u,
-    8u, 1u, 1u, 1u, 0u, 0u,
-    {0,0,0,0}
-};
+    0x38817186bb03f000ULL, 0x3881b186bb03f000ULL, 0x0481e3524a01e183ULL, 0x55e007097c292203ULL,
+    0x386021964f03f183ULL, 0x042023504a0091c5ULL, 0x540000584f2961c5ULL, 0x5482c6c906290703ULL,
+    0x54830108062986c5ULL, 0x3883415007443105ULL, 0x3883c1154a38334bULL, 0x540007994f29534bULL,
+    0x540001934a2993ccULL, 0x5400075a4f2933ccULL, 0x540001d20729a18bULL, 0x3800018f07503043ULL,
+    0x3800220a0614374cULL, 0x380021954503f7c2ULL, 0x3800218d0603f78bULL, 0x380001d3075c31ccULL,
+    0x380021994503f48fULL, 0x5400075645559288ULL, 0x540006d845556349ULL, 0x5400071a455584d0ULL,
+    0x540007820555a3ddULL, 0x3800029f0509021bULL, 0x38000201057d025cULL, 0x540003830528541eULL,
+    0x54000309f9206050ULL, 0x5400034bf92440d0ULL, 0x540013c7352c730eULL, 0x382031873503f34fULL,
+    0x38003186bb03f000ULL, 0x38003186bb03f000ULL, 0x0000000000000000ULL};
+static const uint32_t kUCont_p2d_tex_rgba16f_fs[11] = {37, 37, 37, 0, 19, 0, 0, 0, 19, 0, 0};
+static const uint32_t kUData_p2d_tex_rgba16f_fs[11] = {0x0u, 0x1u,        0x2u,        0xbf000000u,
+                                                       0x0u, 0xfffffffau, 0xfffffffau, 0xfffffffau,
+                                                       0x0u, 0xfffffffau, 0xffffff84u};
+static const RavynV3dShaderBlob kSh_p2d_tex_rgba16f_fs = {kQpu_p2d_tex_rgba16f_fs,
+                                                          67u,
+                                                          kUCont_p2d_tex_rgba16f_fs,
+                                                          kUData_p2d_tex_rgba16f_fs,
+                                                          11u,
+                                                          4u,
+                                                          0u,
+                                                          0u,
+                                                          0u,
+                                                          1u,
+                                                          1u,
+                                                          8u,
+                                                          1u,
+                                                          1u,
+                                                          1u,
+                                                          0u,
+                                                          0u,
+                                                          {0, 0, 0, 0}};
 
 static const uint64_t kQpu_p2d_r16f_cs[13] = {
     0x39813186bb03f000ULL, 0x39817186bb03f000ULL, 0x3981e186bc03f140ULL, 0x38402188bc03f1c0ULL,
