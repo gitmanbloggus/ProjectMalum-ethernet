@@ -15,6 +15,7 @@
 
 #include "eth_rp1_macb.hpp"
 #include "malum_platform.hpp"
+#include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::eth {
@@ -24,6 +25,18 @@ namespace {
 inline constexpr uint64_t kPcie2Phys     = 0x1000120000ULL;
 inline constexpr uint64_t kRp1GemPhys    = 0x1f00100000ULL;
 inline constexpr uint32_t kPhyAddr       = 1u;   /* bcm2712-rpi-5-b.dts: ethernet-phy@1 */
+/* PHY reset is RP1 GPIO32 (ETH_RST_N, active low): bank 1 (GPIO28-33) pin 4. Region offsets from
+ * BAR1 per rp1.dtsi rp1_gpio reg; bank offsets, RIO SET/CLR aliases and FSEL_GPIO per pinctrl-rp1.c. */
+inline constexpr uint32_t kRp1IoBank0 = 0xD0000u;
+inline constexpr uint32_t kRp1RioBank0 = 0xE0000u;
+inline constexpr uint32_t kRp1PadsBank0 = 0xF0000u;
+inline constexpr uint32_t kRp1GpioRegion = 0xC000u;
+inline constexpr uint32_t kPhyRstPin = 32u - 28u;
+inline constexpr uint32_t kPhyRstCtrl = 0x4000u + kPhyRstPin * 8u + 4u;
+inline constexpr uint32_t kPhyRstPad = 0x4004u + kPhyRstPin * 4u;
+inline constexpr uint32_t kRioOutSet = 0x4000u + 0x2000u;
+inline constexpr uint32_t kRioOutClr = 0x4000u + 0x3000u;
+inline constexpr uint32_t kRioOeSet = 0x4004u + 0x2000u;
 inline constexpr uint32_t kRxRingSize    = 512u; /* 512 * 16B = 8 KiB (uncached ml_io_map ring) */
 inline constexpr uint32_t kTxRingSize    = 512u; /* 512 * 16B = 8 KiB (uncached ml_io_map ring) */
 inline constexpr uint32_t kRxBufSize     = 2048u;
@@ -309,7 +322,7 @@ bool poll_phy_link(bool log_changes) noexcept {
     /* Read BMSR twice (link-down bit is latch-low per IEEE 802.3) */
     (void)mdio_read(kPhyAddr, 1u);
     const int bmsr = mdio_read(kPhyAddr, 1u);
-    if (bmsr < 0) return false;
+    if (bmsr < 0 || bmsr == 0xFFFF) return false; /* all-ones: no PHY answered, not link-up */
     const bool up = ((bmsr & 0x0004) != 0);
 
     uint32_t spd = g_drv->speed_mbps ? g_drv->speed_mbps : 1000u;
@@ -924,6 +937,25 @@ uint64_t discover_rp1_gem_phys() noexcept {
     return kRp1GemPhys;
 }
 
+/* Pulse ETH_RST_N low for 5 ms (phy-reset-duration), then leave it driven high. */
+bool release_phy_reset(uint64_t rp1_bar1_pa) noexcept {
+    MmioRegion io{}, rio{}, pads{};
+    if (!io.map(rp1_bar1_pa + kRp1IoBank0, kRp1GpioRegion) ||
+        !rio.map(rp1_bar1_pa + kRp1RioBank0, kRp1GpioRegion) ||
+        !pads.map(rp1_bar1_pa + kRp1PadsBank0, kRp1GpioRegion)) {
+        klog("[RAVYN-ETH] failed to map RP1 GPIO for PHY reset\n");
+        return false;
+    }
+    constexpr uint32_t kBit = 1u << kPhyRstPin;
+    rio.wr32(kRioOutClr, kBit);
+    rio.wr32(kRioOeSet, kBit);
+    pads.wr32(kPhyRstPad, (pads.rd32(kPhyRstPad) & ~0x80u) | 0x40u); /* output enabled, input enabled */
+    io.wr32(kPhyRstCtrl, (io.rd32(kPhyRstCtrl) & ~0x1Fu) | 0x05u);   /* FUNCSEL = RP1_FSEL_GPIO */
+    kpi_IOSleep(5u);
+    rio.wr32(kRioOutSet, kBit);
+    return true;
+}
+
 }  // namespace
 
 bool register_ethernet() noexcept {
@@ -968,8 +1000,10 @@ bool register_ethernet() noexcept {
      * -> RC_BAR4 64 GiB @ 0x10_0000_0000 -> Host 0x0), eliminating the 0x80000000..0xBFFFFFFF hole! */
     g_drv->dma_hi_mask = 0x1000000000ULL;
 
-    /* Extract real Pi 5 factory MAC address programmed by EEPROM in SA1B/SA1T */
-    if ((prev_sa1b != 0u || (prev_sa1t & 0xFFFFu) != 0u) && prev_sa1b != 0xFFFFFFFFu) {
+    /* Board MAC from the firmware (OTP); else whatever the bootloader left in SA1B/SA1T */
+    if (mbox::get_board_mac(g_drv->mac)) {
+        klog("[RAVYN-ETH] board MAC from firmware\n");
+    } else if ((prev_sa1b != 0u || (prev_sa1t & 0xFFFFu) != 0u) && prev_sa1b != 0xFFFFFFFFu) {
         g_drv->mac[0] = static_cast<uint8_t>(prev_sa1b & 0xFFu);
         g_drv->mac[1] = static_cast<uint8_t>((prev_sa1b >> 8) & 0xFFu);
         g_drv->mac[2] = static_cast<uint8_t>((prev_sa1b >> 16) & 0xFFu);
@@ -977,8 +1011,8 @@ bool register_ethernet() noexcept {
         g_drv->mac[4] = static_cast<uint8_t>(prev_sa1t & 0xFFu);
         g_drv->mac[5] = static_cast<uint8_t>((prev_sa1t >> 8) & 0xFFu);
     } else {
-        static constexpr uint8_t kFallbackMac[6] = {0x2cu, 0xcfu, 0x67u, 0x6eu, 0x16u, 0xc1u};
-        mem_copy(g_drv->mac, kFallbackMac, 6u);
+        klog("[RAVYN-ETH] no board MAC from firmware or SA1B/SA1T -> en0 not registered\n");
+        return false;
     }
 
     /* Halt GEM cleanly, keep MDIO management enabled */
@@ -990,13 +1024,23 @@ bool register_ethernet() noexcept {
     g_drv->mmio.wr32(kRegUsrio, 1u); /* RGMII */
     g_drv->mmio.wr32(kRegNcfgr, kNcfgrClkDiv96);
 
-    const int phy_id1 = mdio_read(kPhyAddr, 2u);
-    const int phy_id2 = mdio_read(kPhyAddr, 3u);
+    if (!release_phy_reset(g_drv->rp1_bar1_pa)) return false;
+    int phy_id1 = -1, phy_id2 = -1;
+    for (uint32_t ms = 0; ms < 100u; ++ms) { /* bounded wait for the PHY to answer after reset */
+        phy_id1 = mdio_read(kPhyAddr, 2u);
+        phy_id2 = mdio_read(kPhyAddr, 3u);
+        if (phy_id1 >= 0 && phy_id1 != 0xFFFF && phy_id2 >= 0 && phy_id2 != 0xFFFF) break;
+        kpi_IOSleep(1u);
+    }
     klog("[RAVYN-ETH] BCM54213PE PHY@%u ID=%04x:%04x MAC=%02x:%02x:%02x:%02x:%02x:%02x dmaHi=0x%llx\n",
          kPhyAddr, phy_id1 & 0xFFFF, phy_id2 & 0xFFFF,
          g_drv->mac[0], g_drv->mac[1], g_drv->mac[2],
          g_drv->mac[3], g_drv->mac[4], g_drv->mac[5],
          static_cast<unsigned long long>(g_drv->dma_hi_mask));
+    if (phy_id1 < 0 || phy_id1 == 0xFFFF || phy_id2 < 0 || phy_id2 == 0xFFFF) {
+        klog("[RAVYN-ETH] PHY not answering on MDIO -> en0 not registered\n");
+        return false;
+    }
 
     /* Allocate 64-bit DMA rings & pre-arm 256 zero-copy RX mbufs */
     if (!init_rings()) {
@@ -1124,9 +1168,8 @@ void get_mac_address(uint8_t out_mac[6]) noexcept {
     if (!out_mac) return;
     if (g_drv && g_drv->online) {
         mem_copy(out_mac, g_drv->mac, 6u);
-    } else {
-        static constexpr uint8_t kFallback[6] = {0x2cu, 0xcfu, 0x67u, 0x6eu, 0x16u, 0xc1u};
-        mem_copy(out_mac, kFallback, 6u);
+    } else if (!mbox::get_board_mac(out_mac)) {
+        mem_zero(out_mac, 6u);
     }
 }
 

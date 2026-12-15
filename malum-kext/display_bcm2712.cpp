@@ -621,8 +621,8 @@ void register_timesync_ethernet_stub(IOService *resources) noexcept {
     g_eth_if_instance = kpi_IOMallocData(kEthInstanceSize);
     if (!g_eth_ctrl_vptr || !g_eth_if_vptr || !g_eth_ctrl_instance || !g_eth_if_instance) return;
 
-    static const uint8_t kPi5Mac[6] = {0x2cu, 0xcfu, 0x67u, 0x6eu, 0x16u, 0xc1u};
-    OSData *mac_data = kpi_OSData_withBytes(kPi5Mac, 6u);
+    uint8_t mac[6] = {};
+    OSData *mac_data = mbox::get_board_mac(mac) ? kpi_OSData_withBytes(mac, 6u) : nullptr;
 
     mem_zero(g_eth_ctrl_instance, kProvInstanceSize);
     set_vslot(g_eth_ctrl_vptr, kpi::kSlotDtorD1, dtor_noop);
@@ -676,7 +676,9 @@ void register_timesync_ethernet_stub(IOService *resources) noexcept {
     if (!kpi_IOService_attach(eth, ctrl)) return;
     kpi_IOService_start(eth, ctrl);
     kpi_IOService_registerService(eth, 0u);
-    klog("[RAVYN-ETH] Registered IOEthernetInterface stub (MAC 2c:cf:67:6e:16:c1) for IOTimeSyncClockManager!\n");
+    klog("[RAVYN-ETH] Registered IOEthernetInterface stub (MAC %02x:%02x:%02x:%02x:%02x:%02x) for "
+         "IOTimeSyncClockManager\n",
+         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
 void fb_flip(uint32_t index) noexcept {
