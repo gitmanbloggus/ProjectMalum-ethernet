@@ -415,6 +415,8 @@ bool publish_iohid_device(HidDeviceCtx &ctx) noexcept {
     kpi_IORegistryEntry_setPropU64(svc, "ProductID", ctx.pid, 32u);
     kpi_IORegistryEntry_setPropU64(svc, "PrimaryUsagePage", 0x01u, 32u);
     kpi_IORegistryEntry_setPropU64(svc, "PrimaryUsage", ctx.proto == 2u ? 0x02u : 0x06u, 32u);
+    /* Keyboard driver personalities only match interfaces that carry HIDDefaultBehavior */
+    kpi_IORegistryEntry_setPropStr(svc, "HIDDefaultBehavior", "");
     if (!kpi_IOService_attach(svc, g_usb->usb_provider)) return false;
     if (!kpi_IOHIDDevice_start(obj, g_usb->usb_provider)) return false;
     kpi_IOService_registerService(svc, 0u);
