@@ -1239,3 +1239,63 @@ started `caffeinate`. `autoLoginUserScreenLocked` was also written to
   `ravyn_tryboot.c` helper were dropped rather than committed. Host builds of
   the merged Metal plugin and KEXT ELF compile, but the merged tree has not
   been booted on hardware; the known-good recovery image remains on the card.
+
+### 2026-12-15: Merged desktop + PR #16 USB; native mouse/keyboard and hot-plug verified
+
+`wip/desktop-integration` now combines the fork's bring-up fixes with upstream
+`wip/gpu-desktop` (GPU daemon client, IOMFB cursor-race fix `13551ef`, and the
+26B131 desktop manifest `f88d088`) and upstream `main` (PR #3 GEM PHY fix,
+PR #16 xHCI USB fix, KPI chained fixups, PSCI halt, SIP-off and keystore/xART/
+AppleImage4 wait fixes). The clean-room `_hw_crypt` body stays folded into
+`inject_el1_shim.py`; the fork retains its DeviceTree/root-device/boot-UUID and
+Image4 workarounds. `./scripts/check.sh` passes (101 tests, EL2 builds and the
+synthetic-KPI kext build).
+
+Physical Pi 5 (8 GB, macOS 27.2.1 26B131, SD root, 6 GiB memory), built from
+the real 26B131 kernelcache:
+
+- **Desktop:** HDMI 1920x1080 reaches the Brew auto-login desktop (Golden Gate
+  wallpaper, menu bar, Finder volume icons and Dock). The merged
+  `RavynV3DMetal.bundle` (arm64 CDHash `63fcf0dae3638418f0b09ab195e41d0f76ff9655`,
+  arm64e `594904e8f5d51b1c619219e2863b1eeca4fd3a3b`) is accepted by AMFI and
+  loaded by WindowServer from `/Library/GPUBundles/RavynV3DMetal.bundle`. With
+  no GPU daemon running it takes the CPU fallback path
+  (`gpu daemon: open /private/tmp/malum-gpu.rep failed, errno 2`).
+- **Ethernet:** RP1 GEM comes online with the firmware board MAC
+  `2c:cf:67:c0:ec:66`, 1000 Mbps full duplex; the DHCP address and the
+  static `en0` alias are both reachable.
+- **Native USB:** PR #16's page-pool DMA teardown and hub/HID fixes replace
+  the WIP `IOMemoryDescriptor::map(kIOMapInhibitCache)` alias that broke all
+  enumeration. A Logitech mouse (`046d:c03e`) enumerates on xHCI1 and a Dell
+  keyboard (`413c:2107`) on xHCI0; each publishes `RavynUSBHIDDevice`, matches
+  `AppleUserHIDEventDriver`, and logs `first HID report`. Interactive mouse
+  movement and keyboard input (Shift/Caps Lock) work on the physical display.
+  Plugging in the keyboard after boot enumerates it; unplugging logs
+  `HID xfer cc=4` through the bounded recoveries and force-closes the event
+  driver without the `pmap_recycle_page` panic, and replug re-enumerates.
+- **IOMFB:** includes upstream `13551ef` (copies the cursor at the start of
+  compose and takes `g_out.lock` before updating layer/cursor state and surface
+  caches); moving the mouse no longer panics the compositor. The mailbox
+  wait-for-vsync request now sleeps between status polls (1 ms, 100 ms cap)
+  instead of busy-polling in every swap: an idle desktop was observed at
+  `WindowServer` 0.2% CPU with 22 full frames and 569 cursor-only swaps per
+  10 s (`compose avg 195 us`), whereas full frames average about 4 ms.
+
+**GPU path (malum_gpud + Metal plug-in):** with the GPU daemon binaries and
+plug-in flashed in the TrustCache kernel image, the daemon loads the merged
+`26B131-desk.txt` manifest (`191 specs, 214 pipelines` including the four
+built-in SkyLight pipelines), warms all 214 pipelines with 0 refused, and
+prewarms every pipeline with 0 failed (`145-258 ms` with the Mesa shader disk
+cache populated). Draws are batched with `rwa_draw_wait(0)` and waited once
+per presented frame in `rwa_finish`; `on_pass` waits before CPU texture
+initialisation, and the FIFOs are published only after warming/prewarming so
+the first client frame cannot mix GPU draws with unbuilt pipelines. On
+hardware, `present #1` (1920x1080, 7 draws) and `present #31` (12 draws)
+completed with `0 refused`, and launching TextEdit/Calculator plus moving a
+TextEdit window produced no `slow draw`, `slow present`, or refusal log
+entries. The shader-capture plug-in now serialises spec/constant index lines
+with `os_unfair_lock`, and the manifest was refreshed from a live capture to
+cover the desktop/startup pipelines that were previously refused. Capture is
+still an on-demand workflow: a newly exercised application feature may ask
+for a pipeline the manifest lacks and fall back on the CPU path until the
+capture is merged and the daemon restarted.

@@ -2170,6 +2170,13 @@ RAVYN_RESOLVE_FALLBACK
 - (NSUInteger)length;
 - (id)path;
 @end
+struct mg_lock {
+    uint32_t opaque;
+};
+extern void os_unfair_lock_lock(struct mg_lock *);
+extern void os_unfair_lock_unlock(struct mg_lock *);
+static struct mg_lock gShaderIndexLock;
+
 #define MALUM_SHADER_DIR "/private/tmp/malum_shaders"
 static uint32_t gShaderLibSeq = 0;
 static uint64_t gShaderDumpBytes = 0;
@@ -2183,7 +2190,7 @@ static void malum_shader_dir(void) {
     (void)chmod(MALUM_SHADER_DIR, 0777);
 }
 
-static void malum_shader_index(const char *line) {
+static void malum_shader_index_raw(const char *line) {
     if (gShaderIndexLines >= 6000 || !line) return;
     malum_shader_dir();
     /* O_WRONLY | O_APPEND | O_CREAT on Darwin */
@@ -2198,6 +2205,12 @@ static void malum_shader_index(const char *line) {
     }
     close(fd);
     ++gShaderIndexLines;
+}
+
+static void malum_shader_index(const char *line) {
+    os_unfair_lock_lock(&gShaderIndexLock);
+    malum_shader_index_raw(line);
+    os_unfair_lock_unlock(&gShaderIndexLock);
 }
 
 /* Write one text blob to /private/tmp/malum_shaders/<prefix>_<name>.txt, once (O_WRONLY|O_CREAT|O_EXCL), as one write so threads
@@ -2512,6 +2525,7 @@ static void malum_install_fc_hooks(void) {
  * MTLDataType, and the value's bytes in hex. */
 static void malum_log_spec(uint32_t lib, id base, id spec, id vals) {
     if (!lib) return;
+    os_unfair_lock_lock(&gShaderIndexLock);
     const char *b =
         (base && [base respondsToSelector:@selector(UTF8String)]) ? [(NSString *)base UTF8String] : NULL;
     const char *sp =
@@ -2520,7 +2534,7 @@ static void malum_log_spec(uint32_t lib, id base, id spec, id vals) {
     char line[300];
     snprintf(line, sizeof(line), "spec L%u base=%s name=%s vals=%s n=%u", lib, b ? b : "-", sp ? sp : "-",
              vals ? object_getClassName(vals) : "nil", e ? e->n : 0u);
-    malum_shader_index(line);
+    malum_shader_index_raw(line);
     if (vals && (!e || e->n == 0u) && [vals respondsToSelector:@selector(description)]) {
         id d = [vals performSelector:@selector(description)];
         const char *ds =
@@ -2536,7 +2550,7 @@ static void malum_log_spec(uint32_t lib, id base, id spec, id vals) {
                     seg[k++] = (ds[q] == '\n') ? '|' : ds[q];
                 seg[k] = 0;
                 snprintf(line, sizeof(line), "d %s", seg);
-                malum_shader_index(line);
+                malum_shader_index_raw(line);
             }
         }
     }
@@ -2548,8 +2562,9 @@ static void malum_log_spec(uint32_t lib, id base, id spec, id vals) {
         hex[k] = 0;
         snprintf(line, sizeof(line), "c %d %u %s %s", e->c[i].index, e->c[i].type, hex,
                  e->c[i].name[0] ? e->c[i].name : "-");
-        malum_shader_index(line);
+        malum_shader_index_raw(line);
     }
+    os_unfair_lock_unlock(&gShaderIndexLock);
 }
 
 @implementation RavynV3DMTLFunction
@@ -4275,12 +4290,6 @@ struct mg_pollfd {
     int fd;
     short events, revents;
 };
-struct mg_lock {
-    uint32_t opaque;
-};
-extern void os_unfair_lock_lock(struct mg_lock *);
-extern void os_unfair_lock_unlock(struct mg_lock *);
-
 /* The freestanding build has no Darwin SDK headers. */
 enum {
     MG_NONBLOCK = 4,
@@ -4527,10 +4536,10 @@ static int malum_gpu_texture(RavynV3DMTLTexture *t) {
     }
     if (!t->_contents || !t->_bytesLen || t->_bytesLen > (48u << 20)) return 0;
     uint64_t tok;
-    if (t->_iosurface)
-        tok = (uint64_t)IOSurfaceGetSeed(t->_iosurface) | (1ull << 40);
-    else if (t->_bytesLen <= (1u << 20))
+    if (t->_bytesLen <= (1u << 20))
         tok = malum_gpu_hash(t->_contents, t->_bytesLen & ~7ull);
+    else if (t->_iosurface)
+        tok = (uint64_t)IOSurfaceGetSeed(t->_iosurface) | (1ull << 40);
     else
         tok = (uint64_t)gRavynPresentSeq | (2ull << 40);
     if (t->_gpuTX == gGpuEpoch && t->_gpuTok == tok) return 2;

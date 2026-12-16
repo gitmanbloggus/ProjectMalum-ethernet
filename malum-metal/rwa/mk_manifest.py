@@ -29,13 +29,14 @@ for line in open(idx, encoding="utf-8", errors="replace"):
     p = line.rstrip("\n").split(" ")
     if len(p) >= 3 and p[1] == "WindowServer": lines_by_pid.append(p)
 # n>0 specs: the c lines that follow
-specs = {}; psos = []; plain_functions = set()
+specs = {}; psos = []; plain_functions = set(); spec_names = set()
 i = 0
 while i < len(lines_by_pid):
     p = lines_by_pid[i]
     if p[2] == "spec" and p[3] == "L1":
         kv = dict(x.split("=", 1) for x in p[4:] if "=" in x)
         name, base, n = kv.get("name", "-"), kv["base"], int(kv.get("n", "0"))
+        spec_names.add(name)
         if n > 0:
             cs = []
             j = i + 1
@@ -83,12 +84,14 @@ for fn in os.listdir(cap):
 # logs those as fn records and has no named spec file for them.
 for _, vertex, fragment in psos:
     for name in (vertex, fragment):
-        if name in plain_functions:
+        # A specialized function also logs an `fn` line; it is not a plain library function. Its spec
+        # line gives the real base function, and an incomplete spec must not become S name name.
+        if name in plain_functions and name not in spec_names:
             specs.setdefault(name, (name, []))
 
 res = []
 for name, (base, args) in specs.items():
-    res.append("S %s %s %s" % (name, base, " ".join(args)))
+    res.append(("S %s %s %s" % (name, base, " ".join(args))).rstrip())
 miss = 0; npso = 0; seen = set()
 for lab, v, f in psos:
     if lab in seen: continue
