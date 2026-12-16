@@ -402,6 +402,7 @@ void el2_handle_unhandled(TrapFrame *tf) {
 
 extern void enter_el1_kernel(uint64_t entry_pa, uint64_t x0_arg);
 
+#ifdef MALUM_EL2_RAMDISK_CHECK
 static uint64_t apfs_fletcher64(const volatile uint32_t *blk) {
     uint64_t s1 = 0, s2 = 0;
     for (int i = 2; i < 1024; ++i) {
@@ -445,6 +446,7 @@ static void el2_check_ramdisk(void) {
         uart_puts("\n");
     }
 }
+#endif
 
 void el2_secondary_main(uint64_t cpu_id) {
     if (cpu_id >= MAX_CPUS) { for (;;) __asm__ volatile("wfe"); }
@@ -488,7 +490,9 @@ void el2_main(void) {
     uart_puts(" CNTFRQ="); uart_hex(cntfrq); uart_puts("\n");
 
     el2_setup_cpu(0);
+#ifdef MALUM_EL2_RAMDISK_CHECK
     el2_check_ramdisk();
+#endif
 
     uart_puts("[PI5-M27-EL2] Entering macOS 27.2.1 (26B131) EL1 @ ");
     uart_hex(KERNEL_ENTRY_PA);

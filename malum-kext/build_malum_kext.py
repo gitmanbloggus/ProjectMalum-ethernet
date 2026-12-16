@@ -30,6 +30,8 @@ HOOK_EXPECTED_INSN = 0x940d1847  # bl 0xfffffe000a7bafa8 (_IOFindBSDRoot)
 
 SOURCES = [
     "vc_mailbox.cpp",
+    "status_bcm2712.cpp",
+    "led_bcm2712.cpp",
     "rtc_bcm2712.cpp",
     "sdhci_bcm2712.cpp",
     "pcie_bcm2712.cpp",
@@ -43,6 +45,7 @@ SOURCES = [
     "xhci_rp1.cpp",
     "sdio_bcm2712.cpp",
     "wifi_bcm43455.cpp",
+    "pwrbtn_bcm2712.cpp",
     "apple_usb.cpp",
     "malum_pi5_entry.cpp",
 ]

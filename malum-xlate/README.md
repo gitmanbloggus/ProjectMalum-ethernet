@@ -10,7 +10,7 @@
 | `malum_el1_shim.c` | Bare-metal EL1/EL2 boot trampoline, Apple `boot_args` constructor, BCM2712 GIC-400 + PL011 UART + generic timer handoff, and TrustCache v2 staging |
 | `inject_el1_shim.py` | Injects the EL1 shim and platform patches cleanly into the translated kernelcache |
 | `malum_el2.S` / `malum_el2.c` | Minimal EL2 → EL1 drop stub (`HCR_EL2.VM = 0` — strictly disables Stage-2 translation!) |
-| `malum_pack.py` | Packs the DeviceTree (`DT`), TrustCache v2 (`18,870` entries), and translated `vma2` Mach-O into a single Pi 5 netboot/SD `kernel_2712.img` |
+| `malum_pack.py` | Packs the DeviceTree (`DT`), TrustCache v2 (`18,870` entries), and translated `vma2` Mach-O into a single Pi 5 netboot/SD `kernel_2712.img`; names the machine "Raspberry Pi 5" with chip "Broadcom BCM2712" in About This Mac (`hw.model` stays `VirtualMac2,1`) |
 | `malum_audit.py` | Verifies zero untranslated Apple-proprietary encodings, valid branch fixups, and TrustCache sorting |
 | `extract_ipsw.py` | Extracts the `vma2` kernelcache, DeviceTree and TrustCaches (optionally OS/Cryptex images) from a local IPSW into the default `build/` paths the other tools read |
 | `appledt.py` / `nvram.py` | Apple flattened DeviceTree reader/writer and empty CHRP NVRAM bank builder used by `malum_pack.py` (`python3 malum-xlate/appledt.py DT.bin` dumps a DeviceTree) |
@@ -86,6 +86,9 @@ so the firmware loads it where the packed loader expects it:
 ```
 initramfs ramdisk_gpt.raw 0x08000000
 ```
+
+If the ramdisk doesn't mount, add `--el2-ramdisk-check`: the EL2 stub then checks the APFS superblock's
+Fletcher-64 at the firmware's load address and after its copy, and prints where they first differ.
 
 ## Full macOS on the NVMe SSD
 

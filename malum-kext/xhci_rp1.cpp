@@ -1036,12 +1036,16 @@ void enumerate_port_locked(XhciController &hc, uint32_t port_idx) noexcept {
     uint32_t psc = op_rd32(hc, p_off);
     if ((psc & 1u) == 0u) return;
 
-    if ((psc & 2u) == 0u) {
+    /* Reset even when the port is already enabled: a device takes SET_ADDRESS only in its default state, and an
+     * enabled port whose device was addressed before (firmware, a disabled slot, a replug we tore down) fails
+     * Address Device with a transaction error on every retry otherwise (found by DarwinTV on the same RP1). */
+    {
         op_wr32(hc, p_off, (psc & 0x0E01C3E0u) | (1u << 4) | (1u << 9));
         for (uint32_t i = 0; i < 200u; ++i) {
             udelay(1000u);
             psc = op_rd32(hc, p_off);
-            if ((psc & (1u << 21)) != 0u || (psc & 2u) != 0u) break;
+            /* done: Port Reset Change, or PR cleared with the port enabled */
+            if ((psc & (1u << 21)) != 0u || ((psc & (1u << 4)) == 0u && (psc & 2u) != 0u)) break;
         }
         op_wr32(hc, p_off, (psc & 0x0E01C3E0u) | (1u << 21) | (1u << 17) | (1u << 9));
         udelay(15000u);

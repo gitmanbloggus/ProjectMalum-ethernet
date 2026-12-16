@@ -9,6 +9,7 @@
 #include "nvme_bcm2712.hpp"
 #include "malum_platform.hpp"
 #include "pcie_bcm2712.hpp"
+#include "led_bcm2712.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::nvme {
@@ -586,6 +587,7 @@ IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block
     const uint32_t max_blks_per_cmd = g_nvme->info.max_transfer_bytes / g_nvme->info.sector_bytes;
     if (max_blks_per_cmd == 0u) return kIOReturnIOError;
 
+    led::activity();
     uint64_t done_blks = 0ULL;
     bool ok = true;
     {

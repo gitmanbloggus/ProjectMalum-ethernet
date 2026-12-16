@@ -121,7 +121,7 @@ Apple's USB stack failed to enumerate devices.
 │  malum-kext (Clean-Room C++20 BCM2712 Kernel Drivers, -Werror)             │
 │  • V3D 7.1.7 HAL (4 GiB MMU, CLE, TFU 3.4 GB/s, CSD 295 GFLOPS, OOM Pool)  │
 │  • SDHCI SDR104 (83 MiB/s) · RP1 GbE en0 (920 Mbps) · RP1 USB3 xHCI · HDMI │
-│  • DA9091 PMIC RTC (IORTC) · RP1 PWM fan curve · Mailbox thermal watchdog  │
+│  • DA9091 PMIC RTC (IORTC) · RP1 PWM fan control · Mailbox thermal watchdog│
 ├────────────────────────────────────────────────────────────────────────────┤
 │  Physical Hardware: Raspberry Pi 5 (BCM2712 · 4x Cortex-A76 · V3D 7.1.7)   │
 └────────────────────────────────────────────────────────────────────────────┘
@@ -139,7 +139,7 @@ Apple's USB stack failed to enumerate devices.
 | **Hardware TFU Blit** | **`3,170 – 3,435 MB/s`** | Real hardware DMA blit verified at every boot |
 | **Hardware CSD Compute** | **`246.4 GFLOPS` FP32 @ 1.0 GHz · `295.5 GFLOPS` @ 1.2 GHz** | Boot self-test, Dec 14, full-power PSU. The earlier `123.2 GFLOPS` figure and its `472–475 µs` SAXPY were measured on an under-powered supply with the GPU at about half speed. `cs_saxpy_f32` is bit-exact (`errs=0/262,144`) |
 | **Real-Time Clock** | **Native `IORTC` on the DA9091 PMIC RTC** | Reads/writes the RTC through VideoCore mailbox tags; publishes battery voltages. Without the optional RTC battery the clock resets when power is removed |
-| **Fan Control** | **RP1 PWM1 ch3 (GPIO45), temperature curve** | Kext-driven 4-step curve (≈22% idle → 100% at 48 °C, 3 °C hysteresis, spin-up kick) from the 2 s thermal watchdog. Primitive but functional: it holds ~38 °C at 3.1 GHz on our cooler |
+| **Fan Control** | **RP1 PWM1 ch3 (GPIO45), boot-selectable modes** | `malum_fan=frosty` (hold 45 °C, 40% floor), `quiet` (hold 60 °C), `pios` (Raspberry Pi OS curve) or `max`; default is frosty when overclocked, else pios. Overclocked boots lock the fan at 100% from 68 °C until 60 °C; a stalled fan or failed temperature reads also force 100%. Polled every 1 s by the thermal watchdog, logic host-tested (`tests/test_fan_control.py`) |
 | **Hardware 3D Metal (Indexed + TMU 16× Aniso)** | **`226.3 FPS` (`314.5 HW-FPS`) @ `720p` · `115.8 FPS` (`139.0 HW-FPS`) @ `1080p`** | 3,276 tris/f, HW `INDEXED_PRIM_LIST` + VCM cache, TFU 5-level UIF mipmaps + 67-insn TMU trilinear/16× aniso, 32-bit HW Z-buffer, Liquid Glass HUD (`clJobs=+180`, `tfuJobs=+1`, `csdJobs=+1`, `37.8°C`) |
 | **Shader Compiler** | **`33 / 33` (100%) stock `SkyLight` shaders** | `malum-air2v3d` -> V3D 7.1.7 QPU, 4× thread occupancy, 0 spills |
 | **Hardware Aqua Desktop** | **`0` crashes · `0` stub traps in capture run (`sel=8` + `sel=11` HW)** | Live 16-QPU composited 4K Golden Gate wallpaper, 20 `RGBA16F`→sRGB Dock icons, 2-plane `XR10` Finder volumes, `A8` Menu Bar glyphs & Liquid Glass (Boot 65) |

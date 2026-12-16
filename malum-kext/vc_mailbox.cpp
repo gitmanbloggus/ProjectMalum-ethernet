@@ -1,8 +1,11 @@
 /* Clean-room BCM2712 VideoCore Property Mailbox implementation. */
 
 #include "vc_mailbox.hpp"
+#include "board_info.hpp"
+#include "status_bcm2712.hpp"
 #include "vma2_kpi.hpp"
 #include "eth_rp1_macb.hpp"
+#include "fan_control.hpp"
 
 namespace ravyn::mbox {
 
@@ -21,8 +24,10 @@ inline constexpr uint32_t kMboxFull      = 0x80000000u;
 inline constexpr uint32_t kMboxEmpty     = 0x40000000u;
 inline constexpr uint32_t kPropChannel   = 8u;
 
+inline constexpr uint32_t kTagGetFirmwareRev = 0x00000001u;
 inline constexpr uint32_t kTagGetBoardRev      = 0x00010002u;
 inline constexpr uint32_t kTagGetBoardMac = 0x00010003u;
+inline constexpr uint32_t kTagGetBoardSerial = 0x00010004u;
 inline constexpr uint32_t kTagGetClockRate     = 0x00030002u;
 inline constexpr uint32_t kTagGetMaxClockRate  = 0x00030004u;
 inline constexpr uint32_t kTagGetTemperature   = 0x00030006u;
@@ -49,6 +54,7 @@ struct State {
     uint32_t v3d_target_hz;
     uint32_t core_max_hz;
     bool thermal_throttled;
+    board::Throttle throttle; /* boot, then owned by the watchdog */
 };
 
 State g{};
@@ -115,14 +121,16 @@ bool call_property(uint32_t *words, uint32_t count, bool sleep_wait = false) noe
 
 bool query_u32(uint32_t tag, uint32_t id, uint32_t *out) noexcept {
     uint32_t req[8] = {32u, 0u, tag, 8u, 4u, id, 0u, 0u};
-    if (!call_property(req, 8u)) return false;
+    if (!call_property(req, 8u) || req[2] != tag || req[3] != 8u ||
+        !board::id_reply(req[4], id, req[5], tag == kTagGetClockMeasured))
+        return false;
     if (out) *out = req[6];
     return true;
 }
 
 bool query_no_id(uint32_t tag, uint32_t *out) noexcept {
     uint32_t req[7] = {28u, 0u, tag, 4u, 0u, 0u, 0u};
-    if (!call_property(req, 7u)) return false;
+    if (!call_property(req, 7u) || req[2] != tag || !board::has_reply(req[4], 4u)) return false;
     if (out) *out = req[5];
     return true;
 }
@@ -141,44 +149,62 @@ constexpr uint32_t kThermalSafeV3dHz = 800000000u;
 
 void apply_target_clocks(bool log_result) noexcept {
     /* Only adjust ARM and V3D clocks; never push BCM2712 CORE fabric clock. */
+    const uint32_t arm = arm_target_hz(), v3d = v3d_target_hz();
     uint32_t arm_actual = 0;
-    if (g.arm_target_hz != 0u) set_clock_rate(kClkArm, g.arm_target_hz, 0u, &arm_actual);
-    if (g.v3d_target_hz != 0u) set_clock_rate(kClkV3d, g.v3d_target_hz, 0u, nullptr);
+    if (arm != 0u) set_clock_rate(kClkArm, arm, 0u, &arm_actual);
+    if (v3d != 0u) set_clock_rate(kClkV3d, v3d, 0u, nullptr);
     udelay(2000u);
-    if (log_result && g.arm_target_hz != 0u) {
+    if (log_result && arm != 0u) {
         uint32_t meas = 0;
         get_clock_measured(kClkArm, &meas);
-        klog("[RAVYN-MBOX] ARM clock target=%u MHz -> actual=%u MHz (meas=%u MHz)\n",
-                  g.arm_target_hz / 1000000u, arm_actual / 1000000u, meas / 1000000u);
+        klog("[RAVYN-MBOX] ARM clock target=%u MHz -> actual=%u MHz (meas=%u MHz)\n", arm / 1000000u,
+             arm_actual / 1000000u, meas / 1000000u);
     }
+}
+
+/* Linux drivers/hwmon/raspberrypi-hwmon.c uses one in/out u32, not an
+ * {id, value} pair. Leave the clear mask zero to preserve firmware history. */
+bool poll_throttle() noexcept {
+    uint32_t sample;
+    if (!query_no_id(kTagGetThrottled, &sample)) return false;
+    const uint32_t changed = g.throttle.update(sample);
+    const char *names[] = {"under-voltage", "ARM frequency capped", "throttled", "soft temperature limit"};
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint32_t bit = 1u << i;
+        if (changed & bit)
+            klog("[RAVYN-PWR] %s now=%u has occurred=%u (flags=0x%x)\n", names[i], (sample & bit) ? 1u : 0u,
+                 (g.throttle.sticky & bit) ? 1u : 0u, sample);
+    }
+    return true;
 }
 
 void thermal_watchdog_thread(void *) {
     constexpr uint32_t kHighMilliC = 82000u;
     constexpr uint32_t kLowMilliC  = 72000u;
     for (;;) {
-        kpi_IOSleep(2000u);
+        kpi_IOSleep(fanctl::kPollMs);
+        const bool throttle_ok = poll_throttle();
+        const uint32_t now_ms = static_cast<uint32_t>(now_usec() / 1000u);
         uint32_t temp = 0;
-        if (!get_temperature(&temp)) continue;
-        fan::update(temp);
-        if (!g.thermal_throttled && temp >= kHighMilliC) {
-            g.thermal_throttled = true;
-            const uint32_t safe_arm =
-                (g.arm_target_hz > kThermalSafeArmHz) ? kThermalSafeArmHz : g.arm_target_hz;
-            const uint32_t safe_v3d =
-                (g.v3d_target_hz > kThermalSafeV3dHz) ? kThermalSafeV3dHz : g.v3d_target_hz;
+        const bool temp_ok = get_temperature(&temp);
+        const uint32_t arm = arm_target_hz(), v3d = v3d_target_hz();
+        if (temp_ok && !g.thermal_throttled && temp >= kHighMilliC) {
+            __atomic_store_n(&g.thermal_throttled, true, __ATOMIC_RELAXED);
+            const uint32_t safe_arm = (arm > kThermalSafeArmHz) ? kThermalSafeArmHz : arm;
+            const uint32_t safe_v3d = (v3d > kThermalSafeV3dHz) ? kThermalSafeV3dHz : v3d;
             if (safe_arm) set_clock_rate(kClkArm, safe_arm, 0u, nullptr);
             if (safe_v3d) set_clock_rate(kClkV3d, safe_v3d, 0u, nullptr);
             klog("[RAVYN-THERMAL] die=%u.%u C >= 82.0 C -> safe clocks (%u/%u MHz)\n",
                       temp / 1000u, (temp % 1000u) / 100u,
                       safe_arm / 1000000u, safe_v3d / 1000000u);
-        } else if (g.thermal_throttled && temp <= kLowMilliC) {
-            g.thermal_throttled = false;
+        } else if (temp_ok && g.thermal_throttled && temp <= kLowMilliC) {
+            __atomic_store_n(&g.thermal_throttled, false, __ATOMIC_RELAXED);
             apply_target_clocks(false);
-            klog("[RAVYN-THERMAL] die=%u.%u C <= 72.0 C -> restored clocks (%u/%u MHz)\n",
-                      temp / 1000u, (temp % 1000u) / 100u,
-                      g.arm_target_hz / 1000000u, g.v3d_target_hz / 1000000u);
+            klog("[RAVYN-THERMAL] die=%u.%u C <= 72.0 C -> restored clocks (%u/%u MHz)\n", temp / 1000u,
+                 (temp % 1000u) / 100u, arm / 1000000u, v3d / 1000000u);
         }
+        const auto sample = fan::update(temp_ok, temp, now_ms, g.thermal_throttled);
+        status::update(temp_ok, temp, throttle_ok, g.throttle, g.thermal_throttled, sample);
     }
 }
 
@@ -195,7 +221,7 @@ bool init() noexcept {
     g.ready = true;
 
     uint32_t arm_cur = 0, arm_meas = 0, v3d_cur = 0, core_cur = 0, emmc_cur = 0;
-    uint32_t temp = 0, max_temp = 0, throttled = 0;
+    uint32_t temp = 0, max_temp = 0;
     query_no_id(kTagGetBoardRev, &g.board_rev);
     query_u32(kTagGetClockRate, kClkArm, &arm_cur);
     query_u32(kTagGetClockMeasured, kClkArm, &arm_meas);
@@ -209,11 +235,11 @@ bool init() noexcept {
     query_u32(kTagGetClockRate, kClkEmmc2, &emmc_cur);
     query_u32(kTagGetTemperature, 0u, &temp);
     query_u32(kTagGetMaxTemp, 0u, &max_temp);
-    query_u32(kTagGetThrottled, 0u, &throttled);
+    const bool throttle_ok = poll_throttle();
 
-    klog("[RAVYN-MBOX] BCM2712 rev=0x%x temp=%u.%u C (max=%u.%u C) throttled=0x%x\n",
-              g.board_rev, temp / 1000u, (temp % 1000u) / 100u,
-              max_temp / 1000u, (max_temp % 1000u) / 100u, throttled);
+    klog("[RAVYN-MBOX] BCM2712 rev=0x%x temp=%u.%u C (max=%u.%u C) throttled=0x%x%s\n", g.board_rev,
+         temp / 1000u, (temp % 1000u) / 100u, max_temp / 1000u, (max_temp % 1000u) / 100u, g.throttle.raw,
+         throttle_ok ? "" : " (read failed)");
     klog("[RAVYN-MBOX] CLOCKS ARM=%u/%u MHz (meas=%u) V3D=%u/%u MHz CORE=%u/%u MHz EMMC2=%u MHz\n",
               arm_cur / 1000000u, g.arm_max_hz / 1000000u, arm_meas / 1000000u,
               v3d_cur / 1000000u, g.v3d_max_hz / 1000000u,
@@ -234,6 +260,12 @@ bool init() noexcept {
 }
 
 bool is_ready() noexcept { return g.ready; }
+uint32_t board_revision() noexcept {
+    return g.board_rev;
+}
+bool firmware_revision(uint32_t &out) noexcept {
+    return query_no_id(kTagGetFirmwareRev, &out);
+}
 
 bool set_clock_state(uint32_t clk_id, uint32_t state) noexcept {
     uint32_t req[8] = {32u, 0u, kTagSetClockState, 8u, 8u, clk_id, state, 0u};
@@ -462,7 +494,9 @@ bool parse_edid_preferred_mode(const uint8_t edid[128], EdidMode &out) noexcept 
 bool get_rtc_reg(uint32_t reg_id, uint32_t *out_val) noexcept {
     if (!g.ready || !out_val) return false;
     uint32_t req[8] = {32u, 0u, kTagGetRtcReg, 8u, 8u, reg_id, 0u, 0u};
-    if (!call_property(req, 8u) || (req[4] & 0x80000000u) == 0u) return false;
+    if (!call_property(req, 8u) || req[2] != kTagGetRtcReg || req[3] != 8u ||
+        !board::rtc_reply(req[4], reg_id, req[5]))
+        return false;
     *out_val = req[6];
     return true;
 }
@@ -471,6 +505,12 @@ bool set_rtc_reg(uint32_t reg_id, uint32_t val) noexcept {
     if (!g.ready) return false;
     uint32_t req[8] = {32u, 0u, kTagSetRtcReg, 8u, 8u, reg_id, val, 0u};
     return call_property(req, 8u) && ((req[4] & 0x80000000u) != 0u);
+}
+
+bool get_board_serial(char (&out)[17]) noexcept {
+    uint32_t req[8] = {32u, 0u, kTagGetBoardSerial, 8u, 0u, 0u, 0u, 0u};
+    return call_property(req, 8u) && req[2] == kTagGetBoardSerial && board::has_reply(req[4], 8u) &&
+           board::format_serial(req[5], req[6], out);
 }
 
 bool get_board_mac(uint8_t out_mac[6]) noexcept {
@@ -486,7 +526,12 @@ bool get_board_mac(uint8_t out_mac[6]) noexcept {
     return any != 0u && (b[0] & 0x01u) == 0u; /* reject all-zero and multicast */
 }
 
-uint32_t v3d_target_hz() noexcept { return g.v3d_target_hz; }
+uint32_t v3d_target_hz() noexcept {
+    return __atomic_load_n(&g.v3d_target_hz, __ATOMIC_RELAXED);
+}
+uint32_t arm_target_hz() noexcept {
+    return __atomic_load_n(&g.arm_target_hz, __ATOMIC_RELAXED);
+}
 
 void query_telemetry(Telemetry &out) noexcept {
     mem_zero(&out, sizeof(out));
@@ -499,7 +544,7 @@ void query_telemetry(Telemetry &out) noexcept {
     query_u32(kTagGetClockRate, kClkV3d, &out.v3d_cur_hz);
     query_u32(kTagGetClockMeasured, kClkV3d, &out.v3d_meas_hz);
     query_u32(kTagGetTemperature, 0u, &out.temp_millic);
-    query_u32(kTagGetThrottled, 0u, &out.throttled);
+    query_no_id(kTagGetThrottled, &out.throttled);
 }
 
 void set_target_clocks(uint32_t arm_mhz, uint32_t v3d_mhz,
@@ -508,17 +553,19 @@ void set_target_clocks(uint32_t arm_mhz, uint32_t v3d_mhz,
     /* The new target is remembered either way; while the thermal watchdog is holding the
      * chip at safe clocks, the applied rate stays capped until it restores the targets. */
     if (arm_mhz > 0u) {
-        g.arm_target_hz = clamp_mhz_to_hz(arm_mhz, g.arm_min_hz, g.arm_max_hz);
-        uint32_t req = g.arm_target_hz;
-        if (g.thermal_throttled && req > kThermalSafeArmHz) req = kThermalSafeArmHz;
+        uint32_t req = clamp_mhz_to_hz(arm_mhz, g.arm_min_hz, g.arm_max_hz);
+        __atomic_store_n(&g.arm_target_hz, req, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&g.thermal_throttled, __ATOMIC_RELAXED) && req > kThermalSafeArmHz)
+            req = kThermalSafeArmHz;
         set_clock_rate(kClkArm, req, 0u, &a_hz);
     } else {
         get_clock_rate(kClkArm, &a_hz);
     }
     if (v3d_mhz > 0u) {
-        g.v3d_target_hz = clamp_mhz_to_hz(v3d_mhz, g.v3d_min_hz, g.v3d_max_hz);
-        uint32_t req = g.v3d_target_hz;
-        if (g.thermal_throttled && req > kThermalSafeV3dHz) req = kThermalSafeV3dHz;
+        uint32_t req = clamp_mhz_to_hz(v3d_mhz, g.v3d_min_hz, g.v3d_max_hz);
+        __atomic_store_n(&g.v3d_target_hz, req, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&g.thermal_throttled, __ATOMIC_RELAXED) && req > kThermalSafeV3dHz)
+            req = kThermalSafeV3dHz;
         set_clock_rate(kClkV3d, req, 0u, &v_hz);
     } else {
         get_clock_rate(kClkV3d, &v_hz);
@@ -561,20 +608,19 @@ inline constexpr uint32_t kPwmUpdate = 1u << 31;
 inline constexpr uint32_t kPwmCtrlInv = (1u << 8) | (1u << 0) | (1u << 3); /* FIFO_POP, M/S, inverted */
 inline constexpr uint32_t kPwmRangeCounts = 2078u; /* 41566 ns period at 50 MHz, like Linux */
 
-/* Fan curve from config.txt (fan_temp0..3 / _speed), 3 C hysteresis; level is 0..255.
- * kMinLevel keeps the fan turning gently even when cool. */
-struct Step {
-    uint32_t millic;
-    uint32_t level;
-};
-inline constexpr Step kCurve[] = {{30000u, 55u}, {36000u, 105u}, {42000u, 175u}, {48000u, 255u}};
-inline constexpr uint32_t kHystMilliC = 3000u;
-inline constexpr uint32_t kMinLevel = 55u;
-
+/* The policy (modes, controller, safeguard, stall) lives in fan_control.hpp; this file only drives the
+ * hardware. Level is 0..255. */
 MmioRegion g_pwm;
 bool g_ready = false;
 uint32_t g_level = 0xffffffffu;
-uint32_t g_updates = 0;
+fanctl::Controller g_ctl;
+bool g_oc = false;
+uint32_t g_flags = 0;
+bool g_throttled = false;
+
+bool overclocked() noexcept {
+    return mbox::arm_target_hz() > fanctl::kOverclockArmHz;
+}
 
 void set_level(uint32_t level) noexcept {
     if (level > 255u) level = 255u;
@@ -617,33 +663,64 @@ bool init() noexcept {
     pads.wr32(kPadReg, (pad0 & ~(0x80u | 0x0cu)) | 0x40u | 0x04u);
     io.wr32(kGpioCtrl, io0 & ~(0x1fu | 0x3000u | 0xc000u));
     g_level = 255u;
-    g_ready = true;
 
     klog(
         "[RAVYN-FAN] RP1 @0x%llx: clk_pwm1 ctrl 0x%x->0x%x div %u->1, gpio45 ctrl 0x%x->0x%x pad 0x%x->0x%x, "
         "pwm glob 0x%x->0x%x ch3 0x%x->0x%x tach=0x%x; spin-up at 100%%\n",
         static_cast<unsigned long long>(bar), clk0, clk.rd32(kClkPwm1Ctrl), div0, io0, io.rd32(kGpioCtrl),
         pad0, pads.rd32(kPadReg), g0, g_pwm.rd32(kPwmGlobal), c0, g_pwm.rd32(kPwmCtrl), g_pwm.rd32(kPwmTach));
+
+    char arg[16] = {};
+    const bool have_arg = kpi_PE_parse_boot_argn("malum_fan", arg, sizeof(arg) - 1) != 0;
+    const uint32_t arm_hz = mbox::arm_target_hz();
+    const fanctl::ModeChoice mc = fanctl::select_mode(have_arg ? arg : nullptr, arm_hz);
+    g_oc = overclocked();
+    g_ctl.reset(mc.mode, g_oc, static_cast<uint32_t>(now_usec() / 1000u));
+    if (mc.unknown_arg)
+        klog("[RAVYN-FAN] unknown malum_fan='%s', using %s\n", arg, fanctl::mode_name(mc.mode));
+    if (g_ctl.target_millic() != 0u) {
+        klog("[RAVYN-FAN] mode=%s target=%u C floor=%u/255 (%s: arm %u MHz)\n", fanctl::mode_name(mc.mode),
+             g_ctl.target_millic() / 1000u, g_ctl.floor_level(), mc.from_arg ? "boot-arg" : "default",
+             arm_hz / 1000000u);
+    } else {
+        klog("[RAVYN-FAN] mode=%s (%s: arm %u MHz)\n", fanctl::mode_name(mc.mode),
+             mc.from_arg ? "boot-arg" : "default", arm_hz / 1000000u);
+    }
+    if (g_oc) klog("[RAVYN-FAN] overclocked: fan locks at 100%% from 68 C until 60 C\n");
+
+    __atomic_store_n(&g_ready, true, __ATOMIC_RELEASE); /* the watchdog thread may already be polling */
     return true;
 }
 
-void update(uint32_t temp_millic) noexcept {
-    if (!g_ready) return;
-    /* Spin-up kick: hold 100% for the first 2 polls (~4 s) after init. */
-    if (++g_updates <= 2u) return;
-    uint32_t want = kMinLevel;
-    for (const Step &s : kCurve) {
-        if (temp_millic >= s.millic)
-            want = s.level;
-        else if (g_level >= s.level && g_level != 0xffffffffu && temp_millic + kHystMilliC >= s.millic)
-            want = s.level; /* hysteresis on the way down */
+Sample update(bool temp_ok, uint32_t temp_millic, uint32_t now_ms, bool throttled) noexcept {
+    if (!__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE)) return {};
+
+    const bool oc = overclocked(); /* the V3D service can change the Arm target at runtime */
+    if (oc != g_oc) {
+        g_oc = oc;
+        g_ctl.set_overclocked(oc);
+        klog("[RAVYN-FAN] arm target now %u MHz -> 68 C fan lock %s\n", mbox::arm_target_hz() / 1000000u,
+             oc ? "on" : "off");
     }
-    if (want < kMinLevel) want = kMinLevel;
-    if (want != g_level) {
-        set_level(want);
-        klog("[RAVYN-FAN] die=%u.%u C -> fan %u/255 (tach=0x%x)\n", temp_millic / 1000u,
-             (temp_millic % 1000u) / 100u, want, g_pwm.rd32(kPwmTach));
+
+    const uint32_t tach = g_pwm.rd32(kPwmTach);
+    const fanctl::Outputs out = g_ctl.step({now_ms, temp_ok, temp_millic, tach});
+    if (out.duty != g_level) set_level(out.duty);
+
+    const uint32_t rose = out.flags & ~g_flags, fell = g_flags & ~out.flags;
+    if (rose & fanctl::kFlagStalled) klog("[RAVYN-FAN] stalled: duty>=30%% with tach 0 for 6 s -> 100%%\n");
+    if (fell & fanctl::kFlagStalled) klog("[RAVYN-FAN] tach recovered (0x%x)\n", tach);
+    if (out.log_now || throttled != g_throttled) {
+        klog("[RAVYN-FAN] die=%u.%u C%s -> fan %u/255 tach=0x%x%s%s%s%s%s\n", temp_millic / 1000u,
+             (temp_millic % 1000u) / 100u, temp_ok ? "" : " (read failed)", out.duty, tach,
+             (out.flags & fanctl::kFlagSpinUp) ? " [spinup]" : "",
+             (out.flags & fanctl::kFlagSafeguard) ? " [safeguard]" : "",
+             (out.flags & fanctl::kFlagStalled) ? " [stalled]" : "",
+             (out.flags & fanctl::kFlagTempFail) ? " [tempfail]" : "", throttled ? " [throttled]" : "");
     }
+    g_flags = out.flags;
+    g_throttled = throttled;
+    return {true, out.duty, fanctl::tach_rpm(tach), fanctl::stalled(out.flags)};
 }
 
 } // namespace ravyn::fan

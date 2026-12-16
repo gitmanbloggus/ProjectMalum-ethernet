@@ -12,6 +12,7 @@
  */
 
 #include "sdhci_bcm2712.hpp"
+#include "led_bcm2712.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::sdhci {
@@ -1088,6 +1089,7 @@ IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block
         return kIOReturnSuccess;
     }
 
+    led::activity();
     uint64_t cur_lba = block;
     uint64_t rem = count;
     IOByteCount buf_off = 0;
