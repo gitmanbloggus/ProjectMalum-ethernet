@@ -1,0 +1,16 @@
+--- a/air_to_nir.c
++++ b/air_to_nir.c
+@@ -8308,6 +8308,13 @@
+    }
+    c.nir->info.shared_size = c.shared_size;
+    c.info->threadgroup_bytes = c.shared_size;
++   /* An explicit imageblock and dispatch-sized threadgroup buffers are variable
++    * shared memory: their sizes come from the encoder, after c.shared_size.  The
++    * V3D compiler needs this flag to emit the shared-memory offset and total size
++    * uniforms; without it the shared BO is never relocated into the job and any
++    * shared access faults with an MMU PTI error. */
++   if (c.info->imageblock_pixel_bytes || c.info->threadgroup_buffers)
++      c.nir->info.cs.has_variable_shared_mem = true;
+    c.nir->info.io_lowered = false;
+    if (stage == MESA_SHADER_COMPUTE) {
+       /* the threadgroup size is a dispatch argument, not a shader constant */

@@ -1,0 +1,92 @@
+--- a/air_intrinsics.c
++++ b/air_intrinsics.c
+@@ -2622,14 +2622,21 @@
+ 
+ /* -- an explicit imageblock in a kernel ------------------------------------
+  *
+- * Threadgroup memory laid out a pixel per thread of the group's x by y, each pixel
+- * imageblock_pixel_bytes of the layout the shader declares, from c->imageblock_base (nir_air.h).
+- * The group's width is the workgroup size the runtime compiles the kernel for, so it folds.
++ * Threadgroup memory laid out row-major with the imageblock's width and height (the compute
++ * encoder's -setImageblockWidth:height:, carried as a kernel input the runtime folds), each
++ * pixel imageblock_pixel_bytes of the layout the shader declares, from c->imageblock_base.
+  */
+ static nir_def *
++imageblock_dim(struct air_ctx *c, unsigned which)
++{
++   return nir_load_kernel_input(&c->b, 1, 32, nir_imm_int(&c->b, (int)(4 * which)),
++                                .base = AIR_IMAGEBLOCK_DIMS_INPUT, .range = 8);
++}
++
++static nir_def *
+ imageblock_pixel_offset(struct air_ctx *c, nir_def *x, nir_def *y)
+ {
+-   nir_def *w = nir_channel(&c->b, nir_load_workgroup_size(&c->b), 0);
++   nir_def *w = imageblock_dim(c, 0);
+    nir_def *pix = nir_iadd(&c->b, nir_imul(&c->b, y, w), x);
+    return nir_iadd_imm(&c->b, nir_imul_imm(&c->b, pix, c->info->imageblock_pixel_bytes),
+                        c->imageblock_base);
+@@ -2715,10 +2722,10 @@
+    nir_def *dst = air_get_ssa(c, in->operands[6]);
+    if (!origin || !size || !dst)
+       return false;
+-   /* a size left undefined is the whole block: the group's x by y (CMImaging's write) */
++   /* a size left undefined is the whole block: the imageblock's declared width and height */
+    const struct air_constant *sk = air_value_as_constant(in->operands[5]);
+    if (sk && (sk->ckind == AIR_CONST_UNDEF || sk->ckind == AIR_CONST_POISON))
+-      size = nir_trim_vector(&c->b, nir_load_workgroup_size(&c->b), 2);
++      size = nir_vec2(&c->b, imageblock_dim(c, 0), imageblock_dim(c, 1));
+    struct air_level_place lp;
+    if (!level_place(c, in->operands[7], &lp))
+       return air_error(c, "intrinsic: air.%s to a mip level the shader computes", n->part[0]);
+@@ -2730,6 +2737,21 @@
+    size = nir_u2u32(&c->b, size);
+    dst = nir_u2u32(&c->b, dst);
+ 
++   /* Clip the explicit block write to the image at its bound level: a workgroup covering an
++    * edge tile can span past the texture, and an image store outside the level is invalid. */
++   nir_def *image = tex.index ? nir_iadd_imm(&c->b, tex.index, tex.binding)
++                              : nir_imm_int(&c->b, tex.binding);
++   nir_def *dims = nir_image_size(&c->b, 2, 32, image, nir_imm_int(&c->b, 0),
++                                  .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false);
++   nir_def *dx = nir_channel(&c->b, dst, 0), *dy = nir_channel(&c->b, dst, 1);
++   nir_def *dw = nir_channel(&c->b, dims, 0), *dh = nir_channel(&c->b, dims, 1);
++   nir_def *avail_w = nir_bcsel(&c->b, nir_ult(&c->b, dx, dw), nir_isub(&c->b, dw, dx),
++                                nir_imm_int(&c->b, 0));
++   nir_def *avail_h = nir_bcsel(&c->b, nir_ult(&c->b, dy, dh), nir_isub(&c->b, dh, dy),
++                                nir_imm_int(&c->b, 0));
++   size = nir_vec2(&c->b, nir_umin(&c->b, nir_channel(&c->b, size, 0), avail_w),
++                   nir_umin(&c->b, nir_channel(&c->b, size, 1), avail_h));
++
+    /* the member's own offset in a pixel: the slice's offset less pixel (0, 0)'s */
+    nir_def *member = nir_isub(&c->b, slice->ptr.offset ? nir_u2u32(&c->b, slice->ptr.offset)
+                                                        : nir_imm_int(&c->b, 0),
+@@ -3479,14 +3501,11 @@
+ 
+    if (!strcmp(n.part[0], "imageblock_data"))
+       return imageblock_data(c, in);
+-   /* air.get_imageblock_width / _height: the block is the threadgroup's, a pixel a thread
+-    * (imageblock_pixel_offset lays it out so), so its size is the group's x and y (Portrait's
+-    * backgroundReplacement writes the block out by them) */
++   /* air.get_imageblock_width / _height: the size the compute encoder declared */
+    if (!strcmp(n.part[0], "get_imageblock_width") || !strcmp(n.part[0], "get_imageblock_height")) {
+       if (c->nir->info.stage != MESA_SHADER_COMPUTE)
+          return air_error(c, "intrinsic: air.%s outside a kernel", n.part[0]);
+-      nir_def *size = nir_channel(&c->b, nir_load_workgroup_size(&c->b),
+-                                  !strcmp(n.part[0], "get_imageblock_height"));
++      nir_def *size = imageblock_dim(c, !strcmp(n.part[0], "get_imageblock_height"));
+       air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, size, air_nir_bit_size(c, in->base.type))));
+       return true;
+    }
+--- a/nir_air.h
++++ b/nir_air.h
+@@ -190,6 +190,9 @@
+  * runtime folds in when it compiles for a dispatch (air_shader_info.compares_buffers says it
+  * has to). */
+ #define AIR_BUFFER_ID_INPUT 0x7d00
++/* The imageblock's width and height, two 32-bit words a runtime folds from the compute
++ * encoder's -setImageblockWidth:height: (they need not match the threadgroup size). */
++#define AIR_IMAGEBLOCK_DIMS_INPUT 0x7e00
+ 
+ /* The constant buffer a load of the shader's constant data becomes on a driver without
+  * load_constant (air_shader_info.constant_data): past Metal's 31 buffer indices. */

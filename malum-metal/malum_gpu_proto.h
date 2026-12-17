@@ -36,10 +36,17 @@ enum {
     MG_REPLY = 6,
     MG_TEX_RELEASE = 7, /* uint64_t texture ID, when MG_CAP_TEX_RELEASE was accepted */
     MG_TEX_VIEW = 8,    /* struct mg_tex_view, when MG_CAP_TEX_VIEW was accepted */
+    MG_COMPUTE = 9,     /* struct mg_compute + per-buffer payloads, when MG_CAP_COMPUTE was accepted */
+    MG_TEX_LEVEL = 10,  /* struct mg_tex_level + level payload, when MG_CAP_TEX_LEVEL was accepted */
+    MG_TEX_COPY = 11,   /* struct mg_tex_copy, when MG_CAP_TEX_COPY was accepted */
 };
 
 #define MG_CAP_TEX_RELEASE (1u << 0)
 #define MG_CAP_TEX_VIEW (1u << 1)
+#define MG_CAP_ISO_SHARE (1u << 2)
+#define MG_CAP_COMPUTE (1u << 3)
+#define MG_CAP_TEX_LEVEL (1u << 4)
+#define MG_CAP_TEX_COPY (1u << 5)
 
 struct mg_hdr {
     uint32_t magic, type, len, seq;
@@ -52,15 +59,23 @@ struct mg_pass {
     float clear[4];
     uint32_t
         init_len; /* bytes of initial contents that follow: only when the daemon has no such target and load == 1 */
-    uint32_t pad;
+    uint32_t flags; /* MG_PASS_PRESENT_LINEAR: this target is read back every frame; allocate it raster-order */
+    uint32_t usage; /* MTLTextureUsage from the descriptor; 0 = unspecified (daemon uses its old defaults) */
+    uint32_t mip_levels; /* MTLTextureDescriptor.mipmapLevelCount (0/1: just the base level) */
+    uint32_t level;      /* MTLRenderPassColorAttachmentDescriptor.level (blur pyramid level) */
+    uint32_t slice;      /* MTLRenderPassColorAttachmentDescriptor.slice */
 };
+
+#define MG_PASS_PRESENT_LINEAR 1u
 
 struct mg_tex {
     uint64_t id;
     uint32_t w, h, fmt, pitch;
     uint32_t sw; /* MTLTextureSwizzleChannels, 0 for none */
     uint32_t len;
-    uint32_t pad;
+    uint32_t iosurface_id; /* with MG_CAP_ISO_SHARE and len == 0: shared IOSurface instead of payload */
+    uint32_t usage; /* MTLTextureUsage from the descriptor; 0 = unspecified */
+    uint32_t mip_levels; /* MTLTextureDescriptor.mipmapLevelCount (0/1: just the base level) */
 };
 
 struct mg_tex_view {
@@ -68,6 +83,25 @@ struct mg_tex_view {
     uint64_t parent_id; /* backing texture or render target ID already on the daemon */
     uint32_t fmt;       /* MTLPixelFormat (0 = keep parent's format) */
     uint32_t sw;        /* MTLTextureSwizzleChannels (0 or 0x05040302 = identity) */
+    uint32_t first_level; /* MTLTextureView levels.location */
+    uint32_t level_count; /* MTLTextureView levels.length */
+    uint32_t first_slice; /* MTLTextureView slices.location */
+    uint32_t slice_count; /* MTLTextureView slices.length */
+};
+
+struct mg_tex_level {
+    uint64_t id; /* texture already announced with MG_TEX */
+    uint32_t level;
+    uint32_t w, h; /* pixels at this level */
+    uint32_t pitch;
+    uint32_t len; /* bytes of payload that follow */
+};
+
+struct mg_tex_copy {
+    uint64_t src_id, dst_id; /* both already known to the daemon */
+    uint32_t src_level, dst_level;
+    uint32_t src_x, src_y, dst_x, dst_y;
+    uint32_t w, h;
 };
 
 struct mg_draw {
@@ -82,19 +116,34 @@ struct mg_draw {
     uint64_t ft_id[32];
     uint64_t rt_id; /* the render target the draw is for */
     uint32_t ib_len;
-    uint32_t pad;
+    uint32_t rt_level; /* mip level of the render pass attachment */
+    uint32_t rt_slice; /* slice of the render pass attachment */
+};
+
+struct mg_compute {
+    char label[160];       /* specialized function name, matching a manifest S entry */
+    uint32_t groups[3];    /* threadgroups per axis */
+    uint32_t tg[3];        /* threads per threadgroup, per axis */
+    uint32_t buf_len[16];  /* bytes of each bound buffer that follow the struct (0: unbound) */
+    uint32_t tex_kind[16]; /* 0 none, 1 render target the daemon has, 2 a texture sent with MG_TEX */
+    uint32_t tg_len[16];   /* threadgroup memory bytes per index (0: not set) */
+    uint64_t tex_id[16];
+    uint32_t ib_width, ib_height; /* MTLComputeCommandEncoder setImageblockWidth:height: (0: threadgroup size) */
 };
 
 struct mg_present {
     uint64_t id;
     uint32_t w, h;         /* of the target */
     uint32_t x, y, dw, dh; /* rectangle wanted; dw == 0: all of it */
+    uint32_t iosurface_id; /* optional shared-present IOSurface, 0: through MG_FB */
+    uint32_t pad;
 };
 
 struct mg_reply {
     uint32_t status;     /* 0 ok */
-    uint32_t x, y, w, h; /* what was written to MG_FB */
+    uint32_t x, y, w, h; /* what was written to MG_FB, or to the shared IOSurface when direct != 0 */
     uint32_t draws, drawn, refused;
+    uint32_t direct; /* 1: pixels went straight into the presented IOSurface */
 };
 
 #endif

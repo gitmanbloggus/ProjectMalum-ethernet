@@ -59,6 +59,7 @@ exports:
     symbols:
       - _malloc
       - _calloc
+      - _realloc
       - _free
       - _memcpy
       - _memset

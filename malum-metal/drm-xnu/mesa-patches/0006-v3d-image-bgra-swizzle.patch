@@ -1,0 +1,118 @@
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -547,7 +547,6 @@
+                 case PIPE_FORMAT_A4B4G4R4_UNORM:
+                 case PIPE_FORMAT_A1B5G5R5_UNORM:
+                 case PIPE_FORMAT_B5G6R5_UNORM:
+-                case PIPE_FORMAT_B8G8R8A8_UNORM:
+                 case PIPE_FORMAT_X8Z24_UNORM:
+                 case PIPE_FORMAT_Z16_UNORM:
+                         return false;
+--- a/src/broadcom/compiler/v3d_nir_lower_image_load_store.c
++++ b/src/broadcom/compiler/v3d_nir_lower_image_load_store.c
+@@ -273,6 +273,81 @@
+         }
+ }
+ 
++
++/* V3D's tile/TMU image path uses a canonical RGBA8/RGBA16 data format and an identity
++ * view swizzle for shader images, so BGRA-alike formats need their component order
++ * fixed in NIR: the hardware/format descriptor's swizzle maps logical RGB(A) outputs
++ * to the physical channel order stored in memory. */
++static nir_def *
++v3d_image_store_swizzle(nir_builder *b, nir_def *color, enum pipe_format format)
++{
++        const struct util_format_description *desc = util_format_description(format);
++        if (desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB &&
++            desc->colorspace != UTIL_FORMAT_COLORSPACE_SRGB)
++                return color;
++
++        unsigned nr = util_format_get_nr_components(format);
++        bool identity = true;
++        for (unsigned i = 0; i < nr; i++) {
++                if (desc->swizzle[i] != PIPE_SWIZZLE_X + i) {
++                        identity = false;
++                        break;
++                }
++        }
++        if (identity)
++                return color;
++
++        nir_def *comps[4] = { NULL };
++        for (unsigned i = 0; i < 4; i++) {
++                enum pipe_swizzle s = desc->swizzle[i];
++                if (s >= PIPE_SWIZZLE_X && s <= PIPE_SWIZZLE_W &&
++                    (unsigned)(s - PIPE_SWIZZLE_X) < nr &&
++                    i < color->num_components)
++                        comps[s - PIPE_SWIZZLE_X] = nir_channel(b, color, i);
++        }
++        for (unsigned i = 0; i < nr; i++) {
++                if (!comps[i])
++                        comps[i] = nir_imm_int(b, 0);
++        }
++        return nir_vec(b, comps, nr);
++}
++
++static nir_def *
++v3d_image_load_swizzle(nir_builder *b, nir_def *color, enum pipe_format format)
++{
++        const struct util_format_description *desc = util_format_description(format);
++        if (desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB &&
++            desc->colorspace != UTIL_FORMAT_COLORSPACE_SRGB)
++                return color;
++
++        bool identity = true;
++        for (unsigned i = 0; i < 4; i++) {
++                if (desc->swizzle[i] != PIPE_SWIZZLE_X + i) {
++                        identity = false;
++                        break;
++                }
++        }
++        if (identity)
++                return color;
++
++        bool is_uint = util_format_is_pure_uint(format);
++        bool is_sint = util_format_is_pure_sint(format);
++        nir_def *zero = is_uint || is_sint ? nir_imm_int(b, 0) : nir_imm_float(b, 0.0f);
++        nir_def *one = is_uint || is_sint ? nir_imm_int(b, 1) : nir_imm_float(b, 1.0f);
++        nir_def *comps[4];
++        for (unsigned i = 0; i < 4; i++) {
++                enum pipe_swizzle s = desc->swizzle[i];
++                if (s >= PIPE_SWIZZLE_X && s <= PIPE_SWIZZLE_W &&
++                    (unsigned)(s - PIPE_SWIZZLE_X) < color->num_components)
++                        comps[i] = nir_channel(b, color, s - PIPE_SWIZZLE_X);
++                else if (s == PIPE_SWIZZLE_1)
++                        comps[i] = one;
++                else
++                        comps[i] = zero;
++        }
++        return nir_vec(b, comps, 4);
++}
++
+ static bool
+ v3d42_nir_lower_image_store(nir_builder *b, nir_intrinsic_instr *instr)
+ {
+@@ -288,6 +363,7 @@
+         nir_def *color = nir_trim_vector(b,
+                                              instr->src[3].ssa,
+                                              num_components);
++        color = v3d_image_store_swizzle(b, color, format);
+         nir_def *formatted = NULL;
+ 
+         if (format == PIPE_FORMAT_R11G11B10_FLOAT) {
+@@ -363,6 +439,7 @@
+ 
+         nir_def *color =
+            nir_trim_vector(b, instr->src[3].ssa, num_components);
++        color = v3d_image_store_swizzle(b, color, format);
+         nir_def *formatted = NULL;
+         if (format == PIPE_FORMAT_R9G9B9E5_FLOAT) {
+                 formatted = nir_format_pack_r9g9b9e5(b, color);
+@@ -414,6 +491,7 @@
+                 result = nir_f2f32(b, color);
+         }
+ 
++        result = v3d_image_load_swizzle(b, result, format);
+         nir_def_rewrite_uses_after(&instr->def, result);
+ 
+         return true;

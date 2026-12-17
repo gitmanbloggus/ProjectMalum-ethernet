@@ -200,7 +200,7 @@ void malum_drm_close(int fd) {
  * without any cache maintenance, so a cacheable mapping returns stale lines (a triangle that is missing or half there);
  * the default is Device memory, which faults on Mesa's unaligned NEON stores. */
 #ifndef MALUM_BO_CACHE
-#define MALUM_BO_CACHE 0x400u
+#define MALUM_BO_CACHE 0x300u
 #endif
 
 void *malum_drm_mmap(void *addr, size_t length, int prot, int flags, int fd, uint64_t offset) {

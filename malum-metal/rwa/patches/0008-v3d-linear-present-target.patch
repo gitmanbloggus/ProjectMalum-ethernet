@@ -1,0 +1,40 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -2461,17 +2461,23 @@
+     * the layer's contents with it (Darwin 27 under QEMU, backboardd). They allow nothing a
+     * binding needs: the binding is decided by the bits Metal publishes, and the rest is
+     * said once and left out. */
++   /* Project Malum: bit 30 asks for a raster-order (PIPE_BIND_LINEAR) resource. The window
++    * server's presented drawable is written by the GPU but read back by the CPU every frame;
++    * keeping just that target linear makes the readback a plain memcpy instead of a UIF
++    * decode. Other textures keep the driver's tiled layout for sampling performance. */
++   const unsigned linear_hint = 1u << 30;
+    unsigned known = RWA_USAGE_SHADER_READ | RWA_USAGE_SHADER_WRITE |
+                     RWA_USAGE_RENDER_TARGET | RWA_USAGE_PIXEL_FORMAT_VIEW |
+                     RWA_USAGE_SHADER_ATOMIC;
++   bool force_linear = (shape->usage & linear_hint) != 0;
+    unsigned usage = shape->usage & known;
+-   if (shape->usage & ~known) {
++   if (shape->usage & ~(known | linear_hint)) {
+       static unsigned said;
+-      if (!(said & (shape->usage & ~known))) {
+-         said |= shape->usage & ~known;
++      if (!(said & (shape->usage & ~(known | linear_hint)))) {
++         said |= shape->usage & ~(known | linear_hint);
+          fprintf(stderr, "hakiosmetal: texture usage bits 0x%x are not MTLTextureUsage's "
+                          "published ones; taken as hints, and the texture is made from the "
+-                         "rest (0x%x)\n", shape->usage & ~known, usage);
++                         "rest (0x%x)\n", shape->usage & ~(known | linear_hint), usage);
+       }
+    }
+    bool read = usage == 0 || (usage & RWA_USAGE_SHADER_READ);
+@@ -2525,7 +2531,8 @@
+                    (write ? PIPE_BIND_SHADER_IMAGE : 0) |
+                    ((usage & RWA_USAGE_RENDER_TARGET) || (depth_stencil && !usage)
+                        ? (depth_stencil ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET)
+-                       : 0);
++                       : 0) |
++                   (force_linear ? PIPE_BIND_LINEAR : 0);
+    if (!bind) {
+       bind = PIPE_BIND_SAMPLER_VIEW;
+       read = true;

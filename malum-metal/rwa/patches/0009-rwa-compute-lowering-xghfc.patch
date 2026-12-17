@@ -1,0 +1,337 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -369,6 +369,11 @@
+     * per index, as the first index bound to it, and the offset each is bound at, two words
+     * an index; and what the compiled state was folded from */
+    unsigned buffer_ids[64], cso_buffer_ids[64];
++   /* MTLComputeCommandEncoder imageblock dimensions (0: the threadgroup's x/y), and what
++    * the cached compute state was compiled for */
++   unsigned imageblock_width, imageblock_height;
++   unsigned cso_ib_w, cso_ib_h;
++   unsigned cso_phys_block[3], launch_block[3];
+ };
+ 
+ /* The argument-buffer recorder, whose own block is further down beside the encode calls
+@@ -989,6 +994,31 @@
+             nir_metadata_control_flow, &tb);
+ }
+ 
++/* The imageblock's dimensions (air.imageblock_data, AIR_IMAGEBLOCK_DIMS_INPUT): the encoder's
++ * -setImageblockWidth:height:, which can differ from the threadgroup size (CoreAnimation's
++ * variable blur runs 20x20 threads over a 32x32 imageblock). Folded into each compiled state. */
++static bool
++fold_imageblock_dim_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const unsigned *dims = data;
++   if (intr->intrinsic != nir_intrinsic_load_kernel_input ||
++       nir_intrinsic_base(intr) != AIR_IMAGEBLOCK_DIMS_INPUT ||
++       !nir_src_is_const(intr->src[0]))
++      return false;
++   unsigned k = nir_src_as_uint(intr->src[0]) / 4;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def_replace(&intr->def, nir_imm_int(b, k < 2 ? (int)dims[k] : 0));
++   return true;
++}
++
++static void
++fold_imageblock_dims(nir_shader *nir, unsigned width, unsigned height)
++{
++   unsigned dims[2] = { width ? width : 1, height ? height : 1 };
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_imageblock_dim_instr,
++            nir_metadata_control_flow, dims);
++}
++
+ /* Metal's [[threads_per_grid]] (nir_air.h, AIR_GRID_THREADS_INPUT): for a dispatch of whole
+  * groups, the groups times their size; for one whose last groups are partial, the count it asked
+  * for, read from the constant buffer at `slot` -- the one channel into a running kernel that
+@@ -1205,6 +1235,7 @@
+    if (nir->info.stage == MESA_SHADER_FRAGMENT)
+       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+    /* (a compile that gave no lengths: compute_state_for folds the real ones first) */
++   fold_imageblock_dims(nir, 0, 0);
+    fold_threadgroup_bases(nir, NULL, 0);
+    fold_grid_threads(nir, -1);
+    fold_buffer_ids(nir, NULL);
+@@ -4352,6 +4383,15 @@
+    free(compute);
+ }
+ 
++void
++rwa_compute_set_imageblock(struct rwa_compute *compute, unsigned width, unsigned height)
++{
++   if (!compute)
++      return;
++   compute->imageblock_width = width;
++   compute->imageblock_height = height;
++}
++
+ /* The compiled state for one threadgroup size, made on demand and kept.
+  *
+  * The size is baked in rather than left variable, and that is not optional: softpipe
+@@ -4373,81 +4413,110 @@
+ {
+    struct rwa_device *device = compute->device;
+    bool guarded = grid_slot >= 0;
++   unsigned ibw = compute->imageblock_width ? compute->imageblock_width : block[0];
++   unsigned ibh = compute->imageblock_height ? compute->imageblock_height : block[1];
+ 
+    /* the threadgroup bases matter only to a kernel with a buffer past index 0 */
+    bool bases = compute->info.threadgroup_buffers & ~1u;
+    if (compute->cso && compute->cso_block[0] == block[0] &&
+        compute->cso_block[1] == block[1] && compute->cso_block[2] == block[2] &&
+-       compute->cso_guarded == guarded &&
++       compute->cso_guarded == guarded && compute->cso_ib_w == ibw &&
++       compute->cso_ib_h == ibh &&
+        (!compute->info.compares_buffers ||
+         !memcmp(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids))) &&
+        (!bases || !memcmp(compute->cso_tg_len, compute->threadgroup_len,
+-                          sizeof(compute->threadgroup_len))))
++                          sizeof(compute->threadgroup_len)))) {
++      memcpy(compute->launch_block, compute->cso_phys_block, sizeof compute->launch_block);
+       return compute->cso;
++   }
+ 
+    if (compute->cso) {
+       delete_compute_state(device, compute->cso);
+       compute->cso = NULL;
+    }
+ 
+-   nir_shader *cs = nir_shader_clone(NULL, compute->nir);
+-   if (!cs) {
+-      say(why, why_size, "out of memory compiling the shader");
+-      return NULL;
+-   }
+-   cs->info.workgroup_size[0] = block[0];
+-   cs->info.workgroup_size[1] = block[1];
+-   cs->info.workgroup_size[2] = block[2];
+-   cs->info.workgroup_size_variable = false;
+-   fold_threadgroup_bases(cs, compute->threadgroup_len,
+-                          compute->info.imageblock_pixel_bytes * block[0] * block[1]);
+-   fold_grid_threads(cs, grid_slot);
+-   fold_buffer_ids(cs, compute->buffer_ids);
+-   if (guarded)
+-      guard_grid(cs, (unsigned)grid_slot);
+-
+-   finalize_for_gallium(cs, device->screen);
+-
+-   void *cso = device->pipe->create_compute_state(device->pipe,
+-      &(struct pipe_compute_state){
+-         .ir_type = PIPE_SHADER_IR_NIR, .prog = cs,
+-         .static_shared_mem = cs->info.shared_size });
+-   if (!cso) {
+-      /* The clone is not freed here: a driver that refused it may or may not have taken
+-       * it already, and neither of the two drivers in this build can reach this at all
+-       * (both return a state object and report a bad shader later, at launch).
+-       */
+-      say(why, why_size, "%s would not make a compute pipeline of %s",
+-          device->screen->get_name(device->screen),
+-          compute->info.entry_point ? compute->info.entry_point : "the shader");
+-      return NULL;
+-   }
+-
+-   /* What the compiled variant really takes, where the driver will say: this is the
+-    * hardware's number and not the screen's guess, because it is read off the variant
+-    * ir3 produced (fd6_get_compute_state_info -> threadsize_base * max_waves, doubled
+-    * for a double-wide variant). Checked rather than reported, since the pipeline has
+-    * already told its caller what it believed at creation.
+-    */
+-   if (device->pipe->get_compute_state_info) {
+-      struct pipe_compute_state_object_info si = { 0 };
+-      device->pipe->get_compute_state_info(device->pipe, cso, &si);
+-      unsigned threads = block[0] * block[1] * block[2];
+-      if (si.max_threads && threads > si.max_threads) {
+-         say(why, why_size, "this dispatch asks for %u threads in a threadgroup and the "
+-                            "compiled shader takes at most %u: it uses too many "
+-                            "registers for a group that large", threads, si.max_threads);
+-         delete_compute_state(device, cso);
++   unsigned phys[3] = { block[0], block[1], block[2] };
++   unsigned threads = block[0] * block[1] * block[2];
++   const char *sname = device->screen->get_name(device->screen);
++   const bool is_v3d = !strncmp(sname, "V3D", 3);
++   /* V3D's hardware workgroup limit is the screen's max_threads_per_block (256).
++    * get_compute_state_info's max_threads is V3D_CHANNELS * the QPU thread count
++    * (a register-pressure choice), not a workgroup size: lowering every shader to
++    * 32 threads duplicated its CF up to 32 times and spilled needlessly. Lower only
++    * a workgroup past the hardware limit, to one that fits. */
++   unsigned target = compute->caps.max_threads_per_group &&
++                     threads > compute->caps.max_threads_per_group
++                        ? compute->caps.max_threads_per_group : 0;
++   nir_shader *cs = NULL;
++   void *cso = NULL;
++   for (unsigned attempt = 0; attempt < 10 && !cso; attempt++) {
++      cs = nir_shader_clone(NULL, compute->nir);
++      if (!cs) {
++         say(why, why_size, "out of memory compiling the shader");
+          return NULL;
+       }
++      cs->info.workgroup_size[0] = block[0];
++      cs->info.workgroup_size[1] = block[1];
++      cs->info.workgroup_size[2] = block[2];
++      cs->info.workgroup_size_variable = false;
++      fold_imageblock_dims(cs, ibw, ibh);
++      fold_threadgroup_bases(cs, compute->threadgroup_len,
++                             compute->info.imageblock_pixel_bytes * ibw * ibh);
++      fold_grid_threads(cs, grid_slot);
++      fold_buffer_ids(cs, compute->buffer_ids);
++      if (guarded)
++         guard_grid(cs, (unsigned)grid_slot);
++      unsigned phys_threads = threads;
++      if (target) {
++         NIR_PASS(_, cs, nir_lower_workgroup_size, target);
++         phys[0] = target;
++         phys[1] = 1;
++         phys[2] = 1;
++         phys_threads = target;
++      } else {
++         phys[0] = block[0];
++         phys[1] = block[1];
++         phys[2] = block[2];
++      }
++      finalize_for_gallium(cs, device->screen);
++      cso = device->pipe->create_compute_state(device->pipe,
++         &(struct pipe_compute_state){
++            .ir_type = PIPE_SHADER_IR_NIR, .prog = cs,
++            .static_shared_mem = cs->info.shared_size });
++      if (!cso) {
++         say(why, why_size, "%s would not make a compute pipeline of %s",
++             sname, compute->info.entry_point ? compute->info.entry_point : "the shader");
++         return NULL;
++      }
++      /* (freedreno's API is a real block limit; V3D reports its QPU thread count) */
++      if (is_v3d || !device->pipe->get_compute_state_info)
++         break;
++      struct pipe_compute_state_object_info si = { 0 };
++      device->pipe->get_compute_state_info(device->pipe, cso, &si);
++      if (!si.max_threads || phys_threads <= si.max_threads)
++         break;
++      delete_compute_state(device, cso);
++      cso = NULL;
++      unsigned next = si.max_threads;
++      if (next >= phys_threads)
++         next = phys_threads > 1 ? phys_threads / 2 : 1;
++      target = next;
++      if (attempt == 9)
++         say(why, why_size, "a compute shader needs %u threads in a threadgroup and the "
++                            "%s compiler will not fit more than %u", threads, sname, next);
+    }
+-
++   if (!cso)
++      return NULL;
+    compute->cso = cso;
+    compute->cso_block[0] = block[0];
+    compute->cso_block[1] = block[1];
+    compute->cso_block[2] = block[2];
+-   memcpy(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len));
++   compute->cso_ib_w = ibw;
++   compute->cso_ib_h = ibh;
+    compute->cso_guarded = guarded;
++   memcpy(compute->cso_phys_block, phys, sizeof phys);
++   memcpy(compute->launch_block, phys, sizeof phys);
++   memcpy(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len));
+    memcpy(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids));
+    return cso;
+ }
+@@ -5063,12 +5132,14 @@
+       if (r->level_bias) {
+          int64_t at_bias = (int64_t)*level + r->level_bias;
+          if (at_bias < 0) {
+-            say(why, why_size, "%s writes image %u at mip level %u%+d of buffer %u, which is "
+-                               "below the base level", name, r->index, *level, r->level_bias,
+-                r->level_buffer);
+-            return -1;
++            /* CoreAnimation's variable blur binds image 1 with a -1 bias while the
++             * level word is 0 and its dynamic no_base_mip guard skips the write. The
++             * binding is still valid: clamp the view to level 0; an unguarded write
++             * below the base level is out of range in Metal too. */
++            *level = 0;
++         } else {
++            *level = (unsigned)at_bias;
+          }
+-         *level = (unsigned)at_bias;
+       }
+    }
+    if (*level > t->res->last_level) {
+@@ -5810,13 +5881,6 @@
+    }
+ 
+    unsigned threads = group_size[0] * group_size[1] * group_size[2];
+-   if (compute->caps.max_threads_per_group &&
+-       threads > compute->caps.max_threads_per_group) {
+-      say(why, why_size, "%ux%ux%u is %u threads in one threadgroup and this GPU takes "
+-                         "at most %u", group_size[0], group_size[1], group_size[2],
+-          threads, compute->caps.max_threads_per_group);
+-      return -1;
+-   }
+ 
+    unsigned variable_shared = 0;
+    for (unsigned k = 0; k < 32; k++) {
+@@ -5830,9 +5894,10 @@
+       }
+    }
+    /* every buffer up to the last the kernel takes, each rounded up as its base was, after
+-    * an explicit imageblock of a pixel per thread of the group's x by y */
+-   variable_shared = ALIGN_POT(compute->info.imageblock_pixel_bytes * group_size[0] *
+-                               group_size[1], 16);
++    * the explicit imageblock the encoder declared */
++   unsigned ibw = compute->imageblock_width ? compute->imageblock_width : group_size[0];
++   unsigned ibh = compute->imageblock_height ? compute->imageblock_height : group_size[1];
++   variable_shared = ALIGN_POT(compute->info.imageblock_pixel_bytes * ibw * ibh, 16);
+    for (unsigned k = 0; k < 32; k++)
+       if (compute->info.threadgroup_buffers >> k)
+          variable_shared += ALIGN_POT(compute->threadgroup_len[k], 16);
+@@ -5927,7 +5992,7 @@
+ 
+    struct pipe_grid_info grid = {
+       .work_dim = 3,
+-      .block = { group_size[0], group_size[1], group_size[2] },
++      .block = { compute->launch_block[0], compute->launch_block[1], compute->launch_block[2] },
+       .grid = { groups[0], groups[1], groups[2] },
+       .variable_shared_mem = compute->dynamic_threadgroup || compute->info.imageblock_pixel_bytes
+                                 ? variable_shared : 0,
+@@ -8818,6 +8883,20 @@
+    struct air_constant_value *ffc;
+    unsigned num_ffc =
+       module_constants(render->mem_ctx, fragment_bitcode, fragment_size, &ffc);
++   /* Project Malum: Xghfc is CoreAnimation's fixed-function shadow draw. It blends with the
++    * destination through [[color(0)]]; V3D's tile-buffer color read returns zero in this
++    * path and the whole shadow turns black. Read that attachment through the copy+txf path
++    * the software renderer uses instead. */
++   bool xghfc_sw_fetch = false;
++   {
++      bool has_gamma = false, has_asg = false;
++      for (unsigned k = 0; k < num_ffc; k++) {
++         if (ffc[k].undefined) continue;
++         if (ffc[k].index == 10 && ffc[k].bits) has_gamma = true;
++         if (ffc[k].index == 11 && ffc[k].bits) has_asg = true;
++      }
++      xghfc_sw_fetch = has_gamma && has_asg;
++   }
+    struct air_linked_function *flinked;
+    unsigned num_flinked = module_linked(render->mem_ctx, fragment_bitcode, &flinked);
+    /* (softpipe draws a multisampled attachment with one sample: fake_sw_msaa) */
+@@ -9005,6 +9084,13 @@
+    double t_cso = cost_now_ms();
+    if (device->software)
+       render->sw_fbfetch = fbfetch_mask(fs);
++   else if (xghfc_sw_fetch && fbfetch_mask(fs)) {
++      render->sw_fbfetch = fbfetch_mask(fs);
++      NIR_PASS(_, fs, nir_shader_intrinsics_pass, sw_fbfetch_instr, nir_metadata_control_flow,
++               NULL);
++      fs->info.fs.uses_fbfetch_output = false;
++      fs->info.outputs_read = 0;
++   }
+    render->fs_cso = make_stage_cso(device, fs, render->frag_sw_pair, true, why, why_size);
+    render->times_ms[3] = cost_now_ms() - t_cso;
+    if (!render->fs_cso) {
+--- a/air_metal.h
++++ b/air_metal.h
+@@ -141,6 +141,9 @@
+ 				       size_t size, const char *entry,
+ 				       struct rwa_compute_info *info, char *why, size_t why_size);
+ void rwa_compute_destroy(struct rwa_compute *compute);
++/* MTLComputeCommandEncoder's imageblock dimensions; 0 keeps the historical threadgroup-size
++ * layout. Call before rwa_dispatch_buffers. */
++void rwa_compute_set_imageblock(struct rwa_compute *compute, unsigned width, unsigned height);
+ 
+ /*
+  * A texture. The shape comes from Metal's own descriptor, in Metal's own terms, because that

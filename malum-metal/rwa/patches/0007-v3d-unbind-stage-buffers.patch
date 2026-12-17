@@ -1,0 +1,52 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -4923,6 +4923,9 @@
+  */
+ struct rwa_bound {
+    unsigned num_ssbo, num_views, num_images, num_samplers;
++   /* Constant buffer slots this stage left bound: cleared in unbind_stage so the next draw's
++    * predraw_check_stage_inputs does not walk stale bindings into the previous draw's buffers. */
++   uint64_t constbuf_mask;
+    /* `device` buffers bound at an offset this GPU cannot fetch from and written by the shader:
+     * a copy was bound, and goes back where it came from once the stage has run (unbind_stage) */
+    unsigned num_back;
+@@ -5046,6 +5049,7 @@
+          .user_buffer = info->constant_data, .buffer_size = info->constant_data_size,
+       };
+       pipe->set_constant_buffer(pipe, stage, AIR_CONSTANT_DATA_UBO + device->ubo_base, &cdata);
++      bound->constbuf_mask |= 1ull << (AIR_CONSTANT_DATA_UBO + device->ubo_base);
+    }
+ 
+    for (unsigned i = 0; i < info->num_resources; i++) {
+@@ -5216,6 +5220,7 @@
+             cb.buffer_size = (unsigned)want;
+          }
+          pipe->set_constant_buffer(pipe, stage, r->index + device->ubo_base, &cb);
++         bound->constbuf_mask |= 1ull << (r->index + device->ubo_base);
+          break;
+       }
+ 
+@@ -5390,7 +5395,10 @@
+  * done at all: the caller's next call may be rwa_texture_destroy or rwa_sampler_destroy,
+  * and a Gallium context that still holds a sampler state is holding a pointer the next
+  * delete_sampler_state frees -- softpipe's is a plain FREE (sp_state_sampler.c). The
+- * buffers are left bound (see struct rwa_bound).
++ * buffers are unbound here as well: a constant buffer or SSBO left enabled past the draw
++ * would be checked by the next draw's predraw stage-input scan, and on V3D a stale UBO
++ * still pointing at a resource the driver marked written in the previous job forces that
++ * job to be flushed before the next draw, turning every draw into its own submission.
+  */
+ static void
+ unbind_stage(struct rwa_device *device, mesa_shader_stage stage,
+@@ -5407,6 +5415,11 @@
+       pipe_resource_reference(&copy, NULL);
+       pipe_resource_reference(&home, NULL);
+    }
++   for (unsigned i = 0; i < PIPE_MAX_CONSTANT_BUFFERS; i++)
++      if (bound->constbuf_mask & (1ull << i))
++         pipe->set_constant_buffer(pipe, stage, i, NULL);
++   if (bound->num_ssbo)
++      pipe->set_shader_buffers(pipe, stage, 0, bound->num_ssbo, NULL, 0);
+    if (bound->num_views)
+       pipe->set_sampler_views(pipe, stage, 0, 0, bound->num_views, NULL);
+    if (bound->num_images)

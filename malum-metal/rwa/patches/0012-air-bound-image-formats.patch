@@ -1,0 +1,104 @@
+--- a/air_metal.c
++++ b/air_metal.c
+@@ -374,6 +374,11 @@
+    unsigned imageblock_width, imageblock_height;
+    unsigned cso_ib_w, cso_ib_h;
+    unsigned cso_phys_block[3], launch_block[3];
++   /* The bound format of each image slot for the dispatch being compiled. AIR leaves
++    * image intrinsics format-less (Metal picks the pixel format at bind time), while
++    * V3D's image store lowering needs the concrete format to know how many channels and
++    * bits a texel holds. The compute state is specialized on these too. */
++   enum pipe_format cso_image_fmts[RWA_MAX_TEXTURES];
+ };
+ 
+ /* The argument-buffer recorder, whose own block is further down beside the encode calls
+@@ -4392,6 +4397,35 @@
+    compute->imageblock_height = height;
+ }
+ 
++/* Give format-less AIR image intrinsics the format of the texture bound at their slot. */
++static bool
++set_bound_image_formats_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   (void)b;
++   if (intr->intrinsic != nir_intrinsic_image_load &&
++       intr->intrinsic != nir_intrinsic_image_store &&
++       intr->intrinsic != nir_intrinsic_image_atomic &&
++       intr->intrinsic != nir_intrinsic_image_atomic_swap)
++      return false;
++   if (!nir_intrinsic_has_format(intr) || nir_intrinsic_format(intr) != PIPE_FORMAT_NONE)
++      return false;
++   if (!nir_src_is_const(intr->src[0]))
++      return false;
++   unsigned slot = nir_src_as_uint(intr->src[0]);
++   const enum pipe_format *fmts = data;
++   if (slot >= RWA_MAX_TEXTURES || fmts[slot] == PIPE_FORMAT_NONE)
++      return false;
++   nir_intrinsic_set_format(intr, fmts[slot]);
++   return true;
++}
++
++static void
++set_bound_image_formats(nir_shader *nir, const enum pipe_format *fmts)
++{
++   nir_shader_intrinsics_pass(nir, set_bound_image_formats_cb,
++                              nir_metadata_control_flow, (void *)fmts);
++}
++
+ /* The compiled state for one threadgroup size, made on demand and kept.
+  *
+  * The size is baked in rather than left variable, and that is not optional: softpipe
+@@ -4409,6 +4443,7 @@
+  */
+ static void *
+ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid_slot,
++                  const enum pipe_format image_fmts[RWA_MAX_TEXTURES],
+                   char *why, size_t why_size)
+ {
+    struct rwa_device *device = compute->device;
+@@ -4422,6 +4457,7 @@
+        compute->cso_block[1] == block[1] && compute->cso_block[2] == block[2] &&
+        compute->cso_guarded == guarded && compute->cso_ib_w == ibw &&
+        compute->cso_ib_h == ibh &&
++       !memcmp(compute->cso_image_fmts, image_fmts, sizeof compute->cso_image_fmts) &&
+        (!compute->info.compares_buffers ||
+         !memcmp(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids))) &&
+        (!bases || !memcmp(compute->cso_tg_len, compute->threadgroup_len,
+@@ -4459,6 +4495,7 @@
+       cs->info.workgroup_size[1] = block[1];
+       cs->info.workgroup_size[2] = block[2];
+       cs->info.workgroup_size_variable = false;
++      set_bound_image_formats(cs, image_fmts);
+       fold_imageblock_dims(cs, ibw, ibh);
+       fold_threadgroup_bases(cs, compute->threadgroup_len,
+                              compute->info.imageblock_pixel_bytes * ibw * ibh);
+@@ -4518,6 +4555,7 @@
+    memcpy(compute->launch_block, phys, sizeof phys);
+    memcpy(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len));
+    memcpy(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids));
++   memcpy(compute->cso_image_fmts, image_fmts, sizeof(compute->cso_image_fmts));
+    return cso;
+ }
+ 
+@@ -5962,7 +6000,20 @@
+       }
+    }
+ 
+-   void *cso = compute_state_for(compute, group_size, grid_slot, why, why_size);
++   enum pipe_format image_fmts[RWA_MAX_TEXTURES];
++   for (unsigned i = 0; i < RWA_MAX_TEXTURES; i++)
++      image_fmts[i] = PIPE_FORMAT_NONE;
++   for (unsigned i = 0; i < compute->info.num_resources; i++) {
++      const struct air_resource *r = &compute->info.resources[i];
++      if (r->kind != AIR_RESOURCE_IMAGE || r->index >= RWA_MAX_TEXTURES || r->unused)
++         continue;
++      unsigned src = r->alias ? r->alias_of : r->index;
++      const struct rwa_texture *t = src < bindings->texture_count ? bindings->textures[src] : NULL;
++      if (t)
++         image_fmts[r->index] = TEXFMT(t);
++   }
++
++   void *cso = compute_state_for(compute, group_size, grid_slot, image_fmts, why, why_size);
+    if (!cso)
+       return -1;
+    pipe->bind_compute_state(pipe, cso);

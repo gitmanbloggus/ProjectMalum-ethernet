@@ -54,5 +54,5 @@ echo "built $OUT/rwa_smoke"
 # malum_gpud: the GPU daemon the WindowServer plug-in talks to (see ../malum_gpu_proto.h)
 clang "${CF[@]}" "${INC[@]}" -c "$HERE/malum_gpud.c" -o "$OUT/malum_gpud.o"
 clang++ "${T[@]}" -fuse-ld=lld "$OUT/malum_gpud.o" "$OUT/libmalum_rwa.a" "${LIBS[@]/#/$WORK/build/}" \
-    -framework IOKit -framework CoreFoundation -lz -o "$OUT/malum_gpud"
+    -framework IOKit -framework CoreFoundation -framework IOSurface -lz -o "$OUT/malum_gpud"
 echo "built $OUT/malum_gpud"
