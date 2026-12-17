@@ -184,6 +184,12 @@ template <uint32_t N> struct SurfaceCache {
         for (auto &m : e)
             drop(m);
     }
+
+    bool owns(const Mapped *m) const noexcept {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(m);
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(e);
+        return p >= lo && p < lo + sizeof(e);
+    }
 };
 
 SurfaceCache<4> g_frames{}; // WindowServer rotates a few full-screen surfaces through layer 0
@@ -214,8 +220,7 @@ Rect g_cursor_drawn{}; // single buffer: where the cursor was last blended
 uint64_t g_period_us = 16667u;
 uint32_t g_period_ns = 16666667u;
 uint64_t g_last_frame_us = 0u;
-bool g_vsync_hw = true;
-uint32_t g_fast_vsyncs = 0u;
+bool g_started = false;
 
 /* Telemetry */
 uint32_t g_swaps = 0u;
@@ -346,7 +351,31 @@ void compose(uint8_t *fb, const Rect &r) noexcept {
     /* A copy, not a reference: every band must see the same cursor (callers hold g_out.lock, which is also
      * held while program_swap updates g_cur and the surface caches, so the mapping stays valid). */
     const Cursor c = g_cur;
-    const bool cur_on = c.visible && c.m && !c.screen.empty();
+    bool cur_on = c.visible && c.m && !c.screen.empty();
+    if (cur_on) {
+        bool ok = g_cursors.owns(c.m) && c.m->va && c.screen.x1 <= g_out.width && c.screen.y1 <= g_out.height;
+        if (ok) {
+            const uint64_t sw = c.screen.x1 - c.screen.x0;
+            const uint64_t sh = c.screen.y1 - c.screen.y0;
+            ok = static_cast<uint64_t>(c.src_x) + sw <= c.m->width &&
+                 static_cast<uint64_t>(c.src_y) + sh <= c.m->height;
+        }
+        if (!ok) {
+            static uint32_t bad = 0u;
+            if (bad++ < 8u) {
+                if (g_cursors.owns(c.m))
+                    klog("[MALUM-IOMFB] bad cursor: screen=%u,%u-%u,%u src=%u,%u m=%ux%u stride=%u "
+                         "va=%p cur=%d,%d\n",
+                         c.screen.x0, c.screen.y0, c.screen.x1, c.screen.y1, c.src_x, c.src_y, c.m->width,
+                         c.m->height, c.m->stride, c.m->va, c.x, c.y);
+                else
+                    klog("[MALUM-IOMFB] bad cursor: m=%p screen=%u,%u-%u,%u src=%u,%u cur=%d,%d\n",
+                         static_cast<const void *>(c.m), c.screen.x0, c.screen.y0, c.screen.x1, c.screen.y1,
+                         c.src_x, c.src_y, c.x, c.y);
+            }
+            cur_on = false;
+        }
+    }
     constexpr uint32_t kBand = 16u;
     for (uint32_t y0 = r.y0; y0 < r.y1; y0 += kBand) {
         const uint32_t y1 = umin(r.y1, y0 + kBand);
@@ -522,10 +551,24 @@ void set_cursor(IOSurface *s, int32_t x, int32_t y) noexcept {
     const int64_t cx1 = sx1 > g_out.width ? g_out.width : sx1;
     const int64_t cy1 = sy1 > g_out.height ? g_out.height : sy1;
     if (cx0 >= cx1 || cy0 >= cy1) return;
+    const int64_t src_x = static_cast<int64_t>(ox) + (cx0 - sx0);
+    const int64_t src_y = static_cast<int64_t>(oy) + (cy0 - sy0);
+    if (src_x < 0 || src_y < 0 || static_cast<uint64_t>(src_x) + (cx1 - cx0) > g_cur.m->width ||
+        static_cast<uint64_t>(src_y) + (cy1 - cy0) > g_cur.m->height) {
+        static uint32_t bad = 0u;
+        if (bad++ < 8u)
+            klog("[MALUM-IOMFB] cursor clip failed: x=%d y=%d ext=%u,%u %ux%u m=%ux%u screen="
+                 "%lld,%lld-%lld,%lld src=%lld,%lld\n",
+                 x, y, ox, oy, w, h, g_cur.m->width, g_cur.m->height, static_cast<long long>(cx0),
+                 static_cast<long long>(cy0), static_cast<long long>(cx1), static_cast<long long>(cy1),
+                 static_cast<long long>(src_x), static_cast<long long>(src_y));
+        g_cur.screen = Rect{};
+        return;
+    }
     g_cur.screen = Rect{static_cast<uint32_t>(cx0), static_cast<uint32_t>(cy0), static_cast<uint32_t>(cx1),
                         static_cast<uint32_t>(cy1)};
-    g_cur.src_x = ox + static_cast<uint32_t>(cx0 - sx0);
-    g_cur.src_y = oy + static_cast<uint32_t>(cy0 - sy0);
+    g_cur.src_x = static_cast<uint32_t>(src_x);
+    g_cur.src_y = static_cast<uint32_t>(src_y);
     if (g_cursor_logs < 6u) {
         ++g_cursor_logs;
         klog("[MALUM-IOMFB] cursor %ux%u fmt=0x%08x area=%u,%u %ux%u hotspot=%u,%u at %d,%d\n",
@@ -534,30 +577,16 @@ void set_cursor(IOSurface *s, int32_t x, int32_t y) noexcept {
     }
 }
 
-/* Wait for the next vertical blank. The firmware's wait-for-vsync call is used while it really blocks; if it
- * keeps returning at once, frames are paced by the clock instead. */
+/* Pace frames by the display period with a sleeping wait. The firmware mailbox wait-for-vsync
+ * request is answered at vblank, but polling it (or the udelay tail of clock pacing) kept the
+ * IOMFB swap path busy on the caller's thread for a whole frame per swap. Round the remaining
+ * wait up to the next millisecond so the thread sleeps instead of spinning. */
 void wait_frame() noexcept {
-    const uint64_t t0 = now_usec();
-    if (g_vsync_hw && mbox::wait_vsync()) {
-        const uint64_t t1 = now_usec();
-        if (t1 - t0 >= 1000u) {
-            g_fast_vsyncs = 0u;
-            g_last_frame_us = t1;
-            return;
-        }
-        if (++g_fast_vsyncs >= 120u) {
-            g_vsync_hw = false;
-            klog("[MALUM-IOMFB] firmware vsync wait does not block; pacing frames by the clock (%llu us)\n",
-                 static_cast<unsigned long long>(g_period_us));
-        }
-    }
     const uint64_t now = now_usec();
     const uint64_t next = g_last_frame_us + g_period_us;
     if (g_last_frame_us != 0u && now < next) {
         const uint64_t wait = next - now;
-        if (wait >= 1000u) kpi_IOSleep(static_cast<unsigned int>(wait / 1000u));
-        const uint64_t after = now_usec();
-        if (after < next) udelay(static_cast<uint32_t>(next - after));
+        kpi_IOSleep(static_cast<unsigned int>((wait + 999u) / 1000u));
         g_last_frame_us = next;
     } else {
         g_last_frame_us = now;
@@ -566,6 +595,7 @@ void wait_frame() noexcept {
 
 /* Put the current swap request on screen. Runs on the framebuffer's work loop with its command gate held. */
 void program_swap(void *self, void *req) noexcept {
+    (void)self;
     const uint8_t updates = at<uint8_t>(req, off::kLayerUpdates);
     bool full = false;
     bool cursor = false;
@@ -622,17 +652,14 @@ void program_swap(void *self, void *req) noexcept {
     const uint64_t t2 = now_usec();
     if (g_out.lock) kpi_IOLockUnlock(g_out.lock);
 
-    kpi_IOMFBLegacy_note_vbl_ISR(self, g_period_ns);
-
     g_compose_us += t2 - t1;
     ++g_window_swaps;
     if (g_window_start_us == 0u) g_window_start_us = t0;
     if (t2 - g_window_start_us >= 10000000u) {
         const uint64_t span = t2 - g_window_start_us;
-        klog("[MALUM-IOMFB] %u swaps in %llu ms (%u full frames), compose avg %llu us, vsync=%s\n",
+        klog("[MALUM-IOMFB] %u swaps in %llu ms (%u full frames), compose avg %llu us, paced=clock\n",
              g_window_swaps, static_cast<unsigned long long>(span / 1000u), g_window_full,
-             static_cast<unsigned long long>(g_compose_us / (g_window_swaps ? g_window_swaps : 1u)),
-             g_vsync_hw ? "firmware" : "clock");
+             static_cast<unsigned long long>(g_compose_us / (g_window_swaps ? g_window_swaps : 1u)));
         g_window_start_us = t2;
         g_window_swaps = 0u;
         g_window_full = 0u;
@@ -1072,7 +1099,27 @@ bool mfb_start(void *self, IOService *provider) noexcept {
 
 /* IOMobileFramebufferLegacy::start blocks until IOSurfaceRoot exists, so it runs here, off the boot path. */
 void start_thread(void *) noexcept {
-    (void)vcall<bool>(g_self, kpi::kSlotStart, g_provider);
+    const bool ok = vcall<bool>(g_self, kpi::kSlotStart, g_provider);
+    g_started = ok;
+}
+
+/* The base display's VBL clock is advanced by note_vbl_ISR; hardware calls it from the vsync ISR even when no
+ * swap is queued. Calling it from program_swap as well double-ticks the clock (and wakes display clients twice
+ * per frame), so it runs only on this fixed-period thread. */
+void vbl_thread(void *) noexcept {
+    (void)make_current_thread_realtime(static_cast<uint32_t>(g_period_us), 500u);
+    while (!g_started) kpi_IOSleep(5u);
+    uint64_t next = now_usec() + g_period_us;
+    for (;;) {
+        uint64_t now = now_usec();
+        if (next > now) {
+            kpi_IOSleep(static_cast<unsigned int>((next - now + 999u) / 1000u));
+        }
+        if (g_self) kpi_IOMFBLegacy_note_vbl_ISR(g_self, g_period_ns);
+        next += g_period_us;
+        now = now_usec();
+        if (next < now) next = now + g_period_us;
+    }
 }
 
 } // namespace
@@ -1162,6 +1209,7 @@ IOService *start(IOService *provider, const Scanout &scanout) noexcept {
         return nullptr;
     }
     (void)kpi_IOCreateThread(start_thread, nullptr);
+    (void)kpi_IOCreateThread(vbl_thread, nullptr);
     klog("[MALUM-IOMFB] MalumHDMIFramebuffer created (%ux%u stride %u), starting\n", g_out.width,
          g_out.height, g_out.stride);
     return svc;

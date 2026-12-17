@@ -624,6 +624,9 @@ bool submit_csd_locked(const CsdJobReq &req, uint64_t *elapsed_us) noexcept {
     if (!done || (csts & kIntCsdDoneV7) == 0u || (hsts & kHubIntMmuErr) != 0u) {
         klog("[RAVYN-V3D] CSD FAIL done=%d csts=0x%08x hsts=0x%08x vio=0x%08x csd=0x%08x\n",
                   done ? 1 : 0, csts, hsts, g.hub.rd32(kMmuVioAddr), g.core0.rd32(kCsdStatus));
+        /* The failed job may still be running with its BOs mapped; reset before the caller
+         * frees them, or a later job sees the stale fault and a freed page can be written. */
+        reset_after_fault_locked();
         return false;
     }
     g.csd_jobs++;

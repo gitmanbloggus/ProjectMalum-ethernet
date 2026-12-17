@@ -59,7 +59,7 @@ struct State {
 
 State g{};
 
-bool call_property(uint32_t *words, uint32_t count, bool sleep_wait = false) noexcept {
+bool call_property(uint32_t *words, uint32_t count) noexcept {
     if (!g.ready || count < 4u || count > 256u) return false;
     kpi_IOLockLock(g.lock);
 
@@ -83,30 +83,12 @@ bool call_property(uint32_t *words, uint32_t count, bool sleep_wait = false) noe
     g.reg.wr32(kMboxRegWrite, msg);
 
     ok = false;
-    if (sleep_wait) {
-        /* The wait-for-vsync request is answered at the next vertical blank (~16 ms).
-         * Busy-polling the mailbox for that reply burned most of a CPU core inside every
-         * swap call, so sleep between checks; a 100 ms cap keeps the call bounded. */
-        for (uint32_t t = 0; t < 100u; ++t) {
-            if ((g.reg.rd32(kMboxRegStatus) & kMboxEmpty) != 0u) {
-                kpi_IOSleep(1u);
-                continue;
-            }
-            const uint32_t resp = g.reg.rd32(kMboxRegRead);
-            if ((resp & 0xfu) == kPropChannel) {
-                ok = true;
-                break;
-            }
-            kpi_IOSleep(1u);
-        }
-    } else {
-        for (uint32_t i = 0; i < 500000u; ++i) {
-            if ((g.reg.rd32(kMboxRegStatus) & kMboxEmpty) != 0u) continue;
-            const uint32_t resp = g.reg.rd32(kMboxRegRead);
-            if ((resp & 0xfu) == kPropChannel) {
-                ok = true;
-                break;
-            }
+    for (uint32_t i = 0; i < 500000u; ++i) {
+        if ((g.reg.rd32(kMboxRegStatus) & kMboxEmpty) != 0u) continue;
+        const uint32_t resp = g.reg.rd32(kMboxRegRead);
+        if ((resp & 0xfu) == kPropChannel) {
+            ok = true;
+            break;
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -343,7 +325,7 @@ bool set_virtual_offset(uint32_t x, uint32_t y) noexcept {
 bool wait_vsync() noexcept {
     if (!g.ready) return false;
     uint32_t req[7] = {28u, 0u, 0x0004800eu, 4u, 4u, 0u, 0u};
-    return call_property(req, 7u, true);
+    return call_property(req, 7u);
 }
 
 bool blank_screen(bool blank) noexcept {
